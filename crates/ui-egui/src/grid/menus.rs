@@ -40,12 +40,12 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
     let response = area.show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(230.0);
-            let ascending = ui.button("↑  Sort Ascending");
+            let ascending = crate::widgets::menu_icon_button(ui, crate::icons::Icon::SortAsc, "Sort Ascending", 230.0);
             if ascending.clicked() {
                 let _ = app.run("data.sortAscending", json!({"column": col_to_letters(col)}));
                 close = true;
             }
-            let descending = ui.button("↓  Sort Descending");
+            let descending = crate::widgets::menu_icon_button(ui, crate::icons::Icon::SortDesc, "Sort Descending", 230.0);
             if descending.clicked() {
                 let _ = app.run("data.sortDescending", json!({"column": col_to_letters(col)}));
                 close = true;
@@ -210,13 +210,12 @@ pub(super) fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                 items.insert(i + 1, ("-", ""));
                 items.insert(i + 2, ("Show Details", "pivot.showDetails"));
             }
-            let lang = crate::i18n::current(ui.ctx());
             for (label, id) in items {
                 if label == "-" {
                     ui.separator();
                     continue;
                 }
-                if ui.add(egui::Button::new(lang.tr(label)).frame_when_inactive(false).min_size(vec2(190.0, 20.0))).clicked() {
+                if crate::widgets::menu_icon_button(ui, context_menu_icon(id), label, 200.0).clicked() {
                     close = true;
                     match id {
                         "ui:pasteSpecial" => app.open_dialog("pasteSpecial", json!({})),
@@ -277,6 +276,44 @@ pub(super) fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
             && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !resp.response.rect.contains(p)))
     {
         app.grid.context_menu = None;
+    }
+}
+
+/// Keep icons tied to command IDs rather than translated menu text or row positions.
+fn context_menu_icon(id: &str) -> crate::icons::Icon {
+    use crate::icons::Icon;
+    match id {
+        "edit.cut" => Icon::Cut,
+        "edit.copy" => Icon::Copy,
+        "edit.copyMarkdown" => Icon::Table,
+        "edit.paste" => Icon::Paste,
+        "ui:pasteSpecial" => Icon::Brush,
+        "ui:pasteData" => Icon::TextColumns,
+        "ui:insertCells" | "ui:insertPaste" | "home.insertRows" | "home.insertColumns" => Icon::Insert,
+        "ui:deleteCells" | "home.deleteRows" | "home.deleteColumns" | "object.delete" => Icon::Delete,
+        "edit.clearContents" => Icon::Eraser,
+        "ui:filterValue" => Icon::Filter,
+        "data.sortAscending" => Icon::SortAsc,
+        "data.sortDescending" => Icon::SortDesc,
+        "ui:newComment" => Icon::Comment,
+        "ui:newNote" => Icon::Note,
+        "ui:formatCells" => Icon::Format,
+        "ui:pickList" => Icon::Validation,
+        "ui:defineName" => Icon::Name,
+        "ui:openLink" | "ui:insertLink" => Icon::Link,
+        "edit.clearHyperlinks" => Icon::Eraser,
+        "pivot.showDetails" => Icon::Find,
+        "ui:rowHeight" | "home.autofitRowHeight" => Icon::AlignMiddle,
+        "ui:columnWidth" | "home.autofitColumnWidth" => Icon::AlignCenter,
+        "home.hideRows" | "home.hideColumns" => Icon::Minus,
+        "home.unhideRows" | "home.unhideColumns" => Icon::Plus,
+        "data.group" => Icon::Group,
+        "ui:selectData" => Icon::Table,
+        "ui:formatChart" => Icon::Chart,
+        "ui:editText" => Icon::TextBox,
+        "ui:assignAction" => Icon::Macro,
+        "ui:formatControl" => Icon::Format,
+        _ => Icon::More,
     }
 }
 
@@ -473,13 +510,12 @@ pub(super) fn object_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
             if kind == "chart" {
                 items.extend([("-", ""), ("Select Data…", "ui:selectData"), ("Format Chart Area…", "ui:formatChart")]);
             }
-            let lang = crate::i18n::current(ui.ctx());
             for (label, action) in items {
                 if label == "-" {
                     ui.separator();
                     continue;
                 }
-                if ui.add(egui::Button::new(lang.tr(label)).frame(false).min_size(vec2(190.0, 20.0))).clicked() {
+                if crate::widgets::menu_icon_button(ui, context_menu_icon(action), label, 200.0).clicked() {
                     close = true;
                     match action {
                         "ui:selectData" => app.open_dialog("selectData", json!({"chart": id})),
@@ -600,13 +636,12 @@ pub(super) fn header_menu(app: &mut SheetApp, ui: &mut egui::Ui, was_open: bool)
             if let Some(item) = insert_copied {
                 items.insert(6, item);
             }
-            let lang = crate::i18n::current(ui.ctx());
             for (label, id) in items {
                 if label == "-" {
                     ui.separator();
                     continue;
                 }
-                if ui.add(egui::Button::new(lang.tr(label)).frame_when_inactive(false).min_size(vec2(180.0, 20.0))).clicked() {
+                if crate::widgets::menu_icon_button(ui, context_menu_icon(id), label, 190.0).clicked() {
                     close = true;
                     match id {
                         "ui:pasteSpecial" => app.open_dialog("pasteSpecial", json!({})),

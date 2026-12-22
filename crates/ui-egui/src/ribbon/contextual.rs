@@ -1,5 +1,6 @@
 use super::controls::{act, anchor_keytip, control_keytip, keytip, menu_items, sep};
 use super::galleries::{paint_table_swatch, table_gallery};
+use super::menu_glyphs::chart_type_row;
 use super::{Color32, Icon, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, big_button, icon_button, json, keytip_table, vec2};
 
 /// Draws the Table Design tab: rename, resize, remove duplicates, convert to range, slicer, table options and the style strip.
@@ -165,8 +166,9 @@ pub(super) fn chart_design(app: &mut SheetApp, ui: &mut Ui) {
             ("Funnel", "funnel", ""),
             ("Treemap", "treemap", ""),
         ] {
-            if ui.button(label).clicked() {
+            if chart_type_row(ui, label, k, s).clicked() {
                 act(app, "chart.set", json!({"chart": id, "type": k, "subtype": s}));
+                ui.close();
             }
         }
     });

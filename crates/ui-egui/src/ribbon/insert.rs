@@ -1,7 +1,9 @@
 use super::controls::{act, anchor_keytip, control_keytip, invoke, popup_command, sep};
+use super::menu_glyphs::{chart_type_row, glyph_row};
 use super::{
     Icon, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, big_button, big_split_button, icons, json, small_button, small_toggle_button, vec2,
 };
+use crate::widgets::menu_icon_button;
 
 /// Draws the Insert tab: PivotTable, Table, Pictures, Shapes, Icons, charts, slicer, sparklines, form controls (button, slider, spin button), checkbox, links, comments, text box, header/footer and symbols.
 pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
@@ -21,7 +23,12 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
     pic.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Pictures"));
     egui::Popup::menu(&pic).show(|ui| {
         for (label, placement) in [("Place in Cell", "cell"), ("Place over Cells", "overCells")] {
-            if ui.button(label).clicked() {
+            let row = if placement == "cell" {
+                glyph_row(ui, label, 148.0, |g| g.picture_in_cell())
+            } else {
+                menu_icon_button(ui, Icon::Picture, label, 148.0)
+            };
+            if row.clicked() {
                 app.open_dialog("insertPicture", json!({"placement": placement}));
                 ui.close();
             }
@@ -39,8 +46,11 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
             ("Arrow", "arrow"),
             ("Text Box", "textBox"),
         ] {
-            if ui.button(label).clicked() {
+            let row =
+                if kind == "textBox" { menu_icon_button(ui, Icon::TextBox, label, 148.0) } else { glyph_row(ui, label, 148.0, |g| g.shape(kind)) };
+            if row.clicked() {
                 act(app, "insert.shape", json!({"kind": kind}));
+                ui.close();
             }
         }
     });
@@ -110,8 +120,9 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
                 let forced_c = invoke(app, cid);
                 egui::Popup::menu(&r).open_memory(popup_command(forced_c, r.clicked())).show(|ui| {
                     for (label, k, s) in &subs {
-                        if ui.button(*label).clicked() {
+                        if chart_type_row(ui, label, k, s).clicked() {
                             act(app, "insert.chart", json!({"type": k, "subtype": s}));
+                            ui.close();
                         }
                     }
                 });
@@ -151,8 +162,9 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
                 let forced_c = invoke(app, cid);
                 egui::Popup::menu(&r).open_memory(popup_command(forced_c, r.clicked())).show(|ui| {
                     for (label, k, s) in &subs {
-                        if ui.button(*label).clicked() {
+                        if chart_type_row(ui, label, k, s).clicked() {
                             act(app, "insert.chart", json!({"type": k, "subtype": s}));
+                            ui.close();
                         }
                     }
                 });
@@ -168,8 +180,14 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
     anchor_keytip(app, ui, &sp, &["dialog:sparkline"]);
     egui::Popup::menu(&sp).show(|ui| {
         for (label, kind) in [("Line", "line"), ("Column", "column"), ("Win/Loss", "winLoss")] {
-            if ui.button(label).clicked() {
+            let row = match kind {
+                "line" => menu_icon_button(ui, Icon::Sparkline, label, 116.0),
+                "column" => menu_icon_button(ui, Icon::ChartBar, label, 116.0),
+                _ => glyph_row(ui, label, 116.0, |g| g.win_loss()),
+            };
+            if row.clicked() {
                 app.open_dialog("sparkline", json!({"type": kind}));
+                ui.close();
             }
         }
     });

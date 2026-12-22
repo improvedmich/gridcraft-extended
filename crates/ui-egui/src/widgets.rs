@@ -15,6 +15,33 @@ fn tr<'a>(ui: &Ui, text: &'a str) -> &'a str {
     i18n::current(ui.ctx()).tr(text)
 }
 
+/// A menu item with a decorative icon in a fixed leading column. The whole row is a
+/// single focusable button, with the translated label as its accessible name.
+pub fn menu_icon_row(ui: &mut Ui, label: &str, min_width: f32, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> Response {
+    let label = tr(ui, label);
+    let t = Tokens::get(ui.ctx());
+    let font = theme::ui_font(12.5);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, t.text);
+    let size = vec2(ui.min_rect().width().max(min_width).max(galley.size().x + 38.0), (galley.size().y + 6.0).max(24.0));
+    let (rect, response) = ui.allocate_at_least(size, Sense::click());
+    let visuals = ui.style().interact(&response);
+    if response.hovered() || response.is_pointer_button_down_on() || response.has_focus() {
+        ui.painter().rect_filled(rect, 3.0, if response.is_pointer_button_down_on() { t.pressed } else { t.hover });
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect.shrink(1.0), 3.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+    }
+    let color = if ui.is_enabled() { t.text } else { visuals.text_color() };
+    paint(ui.painter(), Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(20.0, 20.0)), color);
+    ui.painter().galley_with_override_text_color(pos2(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    response
+}
+
+pub fn menu_icon_button(ui: &mut Ui, icon: Icon, label: &str, min_width: f32) -> Response {
+    menu_icon_row(ui, label, min_width, |painter, rect, color| icons::paint(painter, rect, icon, color))
+}
+
 /// Keyboard shortcuts shown after a ribbon tooltip's command name: Excel for Mac's on macOS,
 /// Excel for Windows' elsewhere (each one GridCraft binds). Only the name is translated.
 const TOOLTIP_SHORTCUTS: &[(&str, &str, &str)] = &[

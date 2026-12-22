@@ -280,8 +280,11 @@ pub(super) fn menu_items(app: &mut SheetApp, ui: &mut Ui, items: &[(&str, &str, 
             ui.separator();
             continue;
         }
-        let lang = app.ui.language;
-        let response = ui.add(egui::Button::new(lang.tr(label)).frame_when_inactive(false).min_size(vec2(220.0, 22.0)));
+        let response = crate::widgets::menu_icon_row(ui, label, 220.0, |painter, rect, color| {
+            if let Some(icon) = command_menu_icon(id, p) {
+                crate::icons::paint(painter, rect, icon, color);
+            }
+        });
         if let Some(sequence) = keytip_table::item_letter(app.keytips.prefix().unwrap_or_default(), id) {
             keytip(app, ui, sequence, pos2(response.rect.right() - 10.0, response.rect.center().y));
         }
@@ -304,6 +307,68 @@ pub(super) fn menu_items(app: &mut SheetApp, ui: &mut Ui, items: &[(&str, &str, 
         buttons.push(response);
     }
     menu_focus(app, ui, &buttons);
+}
+
+/// Resolve common ribbon commands to the same glyphs used by their toolbar buttons.
+fn command_menu_icon(id: &str, params: &serde_json::Value) -> Option<crate::icons::Icon> {
+    use crate::icons::Icon;
+    Some(match id {
+        "edit.paste" | "dialog:pasteSpecial" => Icon::Paste,
+        "edit.pasteSpecial" if params["transpose"] == true => Icon::Orientation,
+        "edit.pasteSpecial" if params["link"] == true => Icon::Link,
+        "edit.pasteSpecial" => match params["what"].as_str() {
+            Some("values") => Icon::Table,
+            Some("formulas") => Icon::Fx,
+            Some("formats") => Icon::Brush,
+            _ => Icon::Paste,
+        },
+        "home.underline" => Icon::Underline,
+        "home.orientation" => Icon::Orientation,
+        "home.mergeCenter" | "home.mergeAcross" | "home.mergeCells" => Icon::Merge,
+        "home.unmergeCells" => Icon::BorderAll,
+        "home.numberFormat" => Icon::Currency,
+        "dialog:insertCells" | "home.insertRows" | "home.insertColumns" => Icon::Insert,
+        "dialog:deleteCells" | "home.deleteRows" | "home.deleteColumns" => Icon::Delete,
+        "home.insertSheet" => Icon::NewFile,
+        "home.deleteSheet" => Icon::Close,
+        "dialog:rowHeight" | "home.autofitRowHeight" => Icon::AlignMiddle,
+        "dialog:columnWidth" | "home.autofitColumnWidth" | "dialog:defaultWidth" => Icon::AlignCenter,
+        "home.hideRows" | "home.hideColumns" | "sheet.hide" => Icon::Minus,
+        "home.unhideRows" | "home.unhideColumns" | "sheet.unhide" => Icon::Plus,
+        "dialog:renameSheet" => Icon::TextBox,
+        "dialog:moveSheet" => Icon::Copy,
+        "dialog:protectSheet" | "home.lockCell" => Icon::Lock,
+        "dialog:formatCells" => Icon::Format,
+        "edit.fillDown" => Icon::FillDown,
+        "edit.fillRight" => Icon::Right,
+        "edit.fillLeft" => Icon::Left,
+        "edit.fillUp" => Icon::ChevronUp,
+        "dialog:series" => Icon::ChartLine,
+        "edit.flashFill" => Icon::QuickAnalysis,
+        "edit.clearAll" | "edit.clearContents" => Icon::Eraser,
+        "edit.clearFormats" => Icon::Brush,
+        "edit.clearComments" => Icon::Comment,
+        "edit.clearHyperlinks" => Icon::Link,
+        "data.sortAscending" => Icon::SortAsc,
+        "data.sortDescending" => Icon::SortDesc,
+        "dialog:sort" => Icon::SortFilter,
+        "data.filter" => Icon::Filter,
+        "data.clearFilter" => Icon::Eraser,
+        "data.reapply" => Icon::Redo,
+        "dialog:find" if params["replace"] == true => Icon::Redo,
+        "dialog:find" => Icon::Find,
+        "dialog:goTo" | "dialog:goToSpecial" => Icon::Right,
+        "edit.goToSpecial" => match params["kind"].as_str() {
+            Some("formulas") => Icon::Fx,
+            Some("notes") => Icon::Note,
+            Some("conditionalFormats") => Icon::CondFormat,
+            Some("dataValidation") => Icon::Validation,
+            _ => Icon::Table,
+        },
+        "data.getData" => Icon::OpenFolder,
+        "dialog:fromClipboard" => Icon::Paste,
+        _ => return None,
+    })
 }
 
 /// Up and Down in a menu, as in Excel's: in one that key tips opened (Alt, H, V), the first press

@@ -200,9 +200,9 @@ fn menu_source<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
 fn german_context_menus_have_no_two_items_alike() {
     use crate::i18n::Language;
     let src = include_str!("menus.rs");
-    let cell = menu_labels(menu_source(src, "fn context_menu(", "let lang ="));
+    let cell = menu_labels(menu_source(src, "fn context_menu(", "for (label, id) in items"));
     let (rows, columns) =
-        menu_source(src, "fn header_menu(", "let lang =").split_once("} else {").expect("header menu has a rows and a columns list");
+        menu_source(src, "fn header_menu(", "for (label, id) in items").split_once("} else {").expect("header menu has a rows and a columns list");
     let insert_copied = menu_labels(menu_source(src, "fn insert_copied_item(", "\n}"));
     assert_eq!(insert_copied.len(), 3, "{insert_copied:?}");
     for (menu, keys) in [("cell", cell), ("row header", menu_labels(rows)), ("column header", menu_labels(columns))] {

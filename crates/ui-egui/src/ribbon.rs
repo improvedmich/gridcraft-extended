@@ -20,6 +20,7 @@ mod formulas;
 mod galleries;
 mod home;
 mod insert;
+mod menu_glyphs;
 mod page_layout;
 mod review;
 mod shortcuts;
