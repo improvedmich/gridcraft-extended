@@ -251,7 +251,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 },
             );
             ui.separator();
-            ui.label(egui::RichText::new(lang.tr("Use a field's menu to move it between areas:")).small().color(t.text_dim));
+            ui.label(egui::RichText::new(lang.tr("Drag fields between areas or use the field menu.")).small().color(t.text_dim));
             let area_height = ((ui.available_height() - 110.0) * 0.5).clamp(48.0, 140.0);
             ui.columns(2, |cols| {
                 for (i, (key, label)) in [("filters", "Filters"), ("columns", "Columns"), ("rows", "Rows"), ("values", "Values")].iter().enumerate() {
