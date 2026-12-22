@@ -341,6 +341,10 @@ pub struct GridState {
     pub filter_checks: Option<Vec<gridcraft_engine::cmd::data::FilterChoice>>,
     pub filter_search: String,
     pub filter_buttons: Vec<egui::Id>,
+    /// Preferred width and value-list height of the filter menu in UI points.
+    pub filter_menu_size: Option<egui::Vec2>,
+    /// Fixed upper-left corner for the lifetime of the open menu.
+    pub filter_menu_origin: Option<Pos2>,
     /// Whether a non-empty search narrows an unfiltered column to its matching values on Apply.
     /// False once the column already has a criterion or the user edits checkboxes across searches.
     pub filter_narrow_search: bool,
@@ -496,6 +500,7 @@ impl GridState {
         self.filter_checks = None;
         self.filter_search.clear();
         self.filter_buttons.clear();
+        self.filter_menu_origin = None;
         self.filter_narrow_search = false;
         self.filter_edited_search = None;
     }

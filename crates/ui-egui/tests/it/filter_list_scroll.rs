@@ -61,3 +61,39 @@ fn filter_list_scrolls_with_the_pointer_right_of_the_values() {
     let now = h.query_by_label("ITEM-001").map(|n| n.rect().top());
     assert!(now.is_none_or(|y| y < first.top() - 20.0), "the wheel scrolls the list: ITEM-001 was at {}, now {now:?}", first.top());
 }
+
+#[test]
+fn dragging_the_filter_corner_resizes_the_list_without_discarding_checks() {
+    let mut h = filter_menu_on_a_long_list();
+    let grip = |h: &Harness| h.get_by_label("Resize filter menu").rect().center();
+    let start = grip(&h);
+    let first = h.get_by_label("ITEM-001").rect().center();
+    h.input_mut().events.push(Event::PointerMoved(first));
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerButton { pos: first, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    assert!(!h.state().grid.filter_checks.as_ref().unwrap().iter().find(|c| c.label == "ITEM-001").unwrap().checked);
+    let drag = |h: &mut Harness, from, to| {
+        h.input_mut().events.push(Event::PointerMoved(from));
+        h.run_steps(2);
+        h.input_mut().events.push(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+        h.input_mut().events.push(Event::PointerMoved(to));
+        h.run_steps(3);
+        h.input_mut().events.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+    };
+    drag(&mut h, start, start + vec2(150.0, 90.0));
+    assert!(h.state().grid.filter_menu.is_some());
+    let enlarged = grip(&h);
+    let enlarged_size = h.state().grid.filter_menu_size.unwrap();
+    assert!(enlarged.x > start.x + 100.0 && enlarged.y > start.y + 50.0, "{start:?} -> {enlarged:?}");
+    assert!(!h.state().grid.filter_checks.as_ref().unwrap().iter().find(|c| c.label == "ITEM-001").unwrap().checked);
+    drag(&mut h, enlarged, enlarged - vec2(110.0, 70.0));
+    let shrunk = grip(&h);
+    let shrunk_size = h.state().grid.filter_menu_size.unwrap();
+    assert!(shrunk_size.x < enlarged_size.x - 70.0 && shrunk_size.y < enlarged_size.y - 40.0, "{enlarged_size:?} -> {shrunk_size:?}");
+    assert!(shrunk.x < enlarged.x && shrunk.y < enlarged.y, "{enlarged:?} -> {shrunk:?}");
+    assert!(h.query_by_label("Apply").is_some());
+}

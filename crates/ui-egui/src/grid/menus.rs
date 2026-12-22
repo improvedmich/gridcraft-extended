@@ -3,6 +3,11 @@ use super::geo::Geo;
 use super::tables::filter_table_range;
 use super::{Arc, Drag, FillTag, RangeRef, Rect, Sense, Sheet, SheetApp, Stroke, Tokens, col_to_letters, json, pos2, vec2};
 
+const FILTER_DEFAULT_SIZE: egui::Vec2 = vec2(230.0, 220.0);
+const FILTER_MIN_SIZE: egui::Vec2 = vec2(210.0, 54.0);
+// Room for sorting, search, select-all, footer buttons, grip and frame.
+const FILTER_CHROME: egui::Vec2 = vec2(16.0, 210.0);
+
 /// Draws the filter-header popup: sort, search/select-all, apply/clear, a lazily installed table autofilter, new-open search focus and dismissal.
 pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_open: bool) {
     let Some((col, row, at)) = app.grid.filter_menu else { return };
@@ -36,16 +41,22 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
     let on_button = ui.ctx().memory(|m| m.focused()).is_some_and(|f| app.grid.filter_buttons.contains(&f));
     let enter = !on_button && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let mut close = false;
-    let area = egui::Area::new(egui::Id::unique("filter_menu")).fixed_pos(at + vec2(-180.0, 10.0)).order(egui::Order::Foreground);
+    let screen = ui.ctx().content_rect();
+    let preferred = app.grid.filter_menu_size.unwrap_or(FILTER_DEFAULT_SIZE);
+    let size = preferred.min((screen.size() - FILTER_CHROME).max(FILTER_MIN_SIZE));
+    let total = size + FILTER_CHROME;
+    let origin = app.grid.filter_menu_origin.unwrap_or(at + vec2(-180.0, 10.0)).min(screen.max - total).max(screen.min);
+    app.grid.filter_menu_origin = Some(origin);
+    let area = egui::Area::new(egui::Id::unique("filter_menu")).fixed_pos(origin).order(egui::Order::Foreground);
     let response = area.show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
-            ui.set_width(230.0);
-            let ascending = crate::widgets::menu_icon_button(ui, crate::icons::Icon::SortAsc, "Sort Ascending", 230.0);
+            ui.set_width(size.x);
+            let ascending = crate::widgets::menu_icon_button(ui, crate::icons::Icon::SortAsc, "Sort Ascending", size.x);
             if ascending.clicked() {
                 let _ = app.run("data.sortAscending", json!({"column": col_to_letters(col)}));
                 close = true;
             }
-            let descending = crate::widgets::menu_icon_button(ui, crate::icons::Icon::SortDesc, "Sort Descending", 230.0);
+            let descending = crate::widgets::menu_icon_button(ui, crate::icons::Icon::SortDesc, "Sort Descending", size.x);
             if descending.clicked() {
                 let _ = app.run("data.sortDescending", json!({"column": col_to_letters(col)}));
                 close = true;
@@ -93,7 +104,7 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
             }
             // Full width: shrunk to the longest value, the scroll bar sat mid-menu and the wheel only
             // worked over the values themselves (#432).
-            egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(size.y).auto_shrink([false, false]).show(ui, |ui| {
                 for c in checks.iter_mut().filter(|c| matches(&c.label)) {
                     if ui.checkbox(&mut c.checked, c.label.as_str()).changed() {
                         edited = true;
@@ -149,11 +160,54 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                     close = true;
                 }
             });
+            let grip = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| filter_resize_grip(ui)).inner;
+            app.grid.filter_buttons.push(grip.id);
+            let mut delta = grip.drag_delta();
+            if grip.has_focus() {
+                ui.ctx().memory_mut(|m| {
+                    m.set_focus_lock_filter(grip.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() })
+                });
+                ui.input_mut(|i| {
+                    for (key, step) in [
+                        (egui::Key::ArrowRight, vec2(16.0, 0.0)),
+                        (egui::Key::ArrowLeft, vec2(-16.0, 0.0)),
+                        (egui::Key::ArrowDown, vec2(0.0, 16.0)),
+                        (egui::Key::ArrowUp, vec2(0.0, -16.0)),
+                    ] {
+                        if i.consume_key(egui::Modifiers::NONE, key) {
+                            delta += step;
+                        }
+                    }
+                });
+            }
+            if delta != egui::Vec2::ZERO {
+                let max = (screen.max - origin - FILTER_CHROME).max(FILTER_MIN_SIZE);
+                app.grid.filter_menu_size = Some((size + delta).max(FILTER_MIN_SIZE).min(max));
+                ui.ctx().request_repaint();
+            }
         });
     });
     if close || popup_dismissed(&response.response, was_open) {
         app.grid.close_filter_menu();
     }
+}
+
+fn filter_resize_grip(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click_and_drag());
+    let label = crate::i18n::current(ui.ctx()).tr("Resize filter menu");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let stroke = ui.style().interact(&response).fg_stroke;
+    for length in [5.0, 10.0, 15.0] {
+        let corner = rect.right_bottom() - vec2(3.0, 3.0);
+        ui.painter().line_segment([corner - vec2(length, 0.0), corner - vec2(0.0, length)], stroke);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(1.0, Tokens::get(ui.ctx()).accent), egui::StrokeKind::Inside);
+    }
+    if response.hovered() || response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+    }
+    response
 }
 
 /// Draws and dispatches the cell context menu, including Show Details when offered, clipboard and insert/format actions; closes on Esc or an outside press.
