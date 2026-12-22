@@ -798,6 +798,12 @@ fn resolve_from_workbook() {
     assert_eq!(d.series[2].name, "Literal");
     assert_eq!(d.series[2].values.len(), 4);
     assert_eq!(d.series[2].number_format, "0.0%");
+    assert_eq!(series_value_source(&wb, 0, &c, 1, 1), Some((0, CellRef::new(2, 2))));
+    assert_eq!(series_value_source(&wb, 0, &c, 2, 1), None);
+    c.series[1].values = "(Sales!B2:B3,Sales!C3)".into();
+    let d = resolve(&wb, 0, &c);
+    assert_eq!(d.series[1].values, vec![Some(100.0), Some(250.0), Some(5.0)]);
+    assert_eq!(series_value_source(&wb, 0, &c, 1, 2), Some((0, CellRef::new(2, 2))));
 
     // Default categories.
     c.series.remove(0);

@@ -9,6 +9,8 @@ use gridcraft_chart::{ChartLabels, HAlign, Prim, VAlign};
 use gridcraft_engine::model::{Anchor, ObjKind, ObjRef, ShapeKind, Sheet, Workbook};
 
 use crate::SheetApp;
+use crate::chart_points::{ChartPoints, InspectChart};
+use crate::chartcache::RenderedChart;
 use crate::grid::Geo;
 use crate::theme::{self, Tokens};
 
@@ -254,18 +256,30 @@ fn paint_shape_text(p: &Painter, wb: &Workbook, sp: &gridcraft_engine::model::Sh
 }
 
 /// Resolves and renders `ch` (chart `ci` of sheet `si`), at zoom `z`.
-fn render_chart(p: &Painter, z: f32, wb: &Workbook, si: usize, ch: &gridcraft_engine::model::Chart) -> Vec<Prim> {
+fn render_chart(p: &Painter, z: f32, wb: &Workbook, si: usize, ch: &gridcraft_engine::model::Chart) -> RenderedChart {
     #[cfg(test)]
     tests::RENDERS.with(|c| c.set(c.get() + 1));
     let data = gridcraft_chart::resolve(wb, si, ch);
     let m = EguiMeasure { painter: p, z };
-    let labels = ChartLabels { cumulative: crate::i18n::current(p.ctx()).tr("Cumulative %") };
-    gridcraft_chart::render_with_labels(ch, &data, ch.anchor.width, ch.anchor.height, &m, &labels)
+    let lang = crate::i18n::current(p.ctx());
+    let labels = ChartLabels { cumulative: lang.tr("Cumulative %") };
+    let mut marks = Vec::new();
+    let translate = |text: &'static str| -> &'static str { lang.tr(text) };
+    let prims = gridcraft_chart::render_with_marks(ch, &data, ch.anchor.width, ch.anchor.height, &m, &labels, (&mut marks, &translate));
+    RenderedChart { prims, points: ChartPoints::new(marks, data) }
 }
 
 /// The primitives of chart `ci` of sheet `si`: from the frame cache when the workbook, zoom and
 /// screen scale are those it was rendered for, else rendered now (see [`crate::chartcache`]).
-fn chart_prims(app: &SheetApp, p: &Painter, z: f32, wb: &Arc<Workbook>, si: usize, ci: usize, ch: &gridcraft_engine::model::Chart) -> Arc<[Prim]> {
+fn chart_prims(
+    app: &SheetApp,
+    p: &Painter,
+    z: f32,
+    wb: &Arc<Workbook>,
+    si: usize,
+    ci: usize,
+    ch: &gridcraft_engine::model::Chart,
+) -> Arc<RenderedChart> {
     // Only the active document's own workbook is cached: anything else cannot be tied to a uid.
     let Some(d) = app.session.active().filter(|d| Arc::ptr_eq(&d.wb, wb)) else {
         return render_chart(p, z, wb, si, ch).into();
@@ -299,7 +313,16 @@ pub(crate) fn objects_hidden(wb: &Workbook) -> bool {
     wb.show_objects == gridcraft_engine::model::ShowObjects::None
 }
 
-pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Workbook>, si: usize, sh: &Sheet) -> Vec<PaintedObject> {
+pub(crate) fn paint_objects(
+    app: &SheetApp,
+    ui: &egui::Ui,
+    grid: &egui::Response,
+    geo: &Geo,
+    wb: &Arc<Workbook>,
+    si: usize,
+    sh: &Sheet,
+) -> Vec<PaintedObject> {
+    let p = &ui.painter_at(geo.cells);
     let mut painted = Vec::new();
     if objects_hidden(wb) {
         return painted;
@@ -420,19 +443,7 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
         }
         done(start, r);
     }
-    for (ci, ch) in sh.charts.iter().enumerate() {
-        let r = anchor_rect(geo, sh, &ch.anchor);
-        if !r.intersects(p.clip_rect()) {
-            continue;
-        }
-        let start = p.add(egui::Shape::Noop);
-        // Soft shadow + white card.
-        p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
-        p.rect_filled(r, 0.0, Tokens::get(p.ctx()).grid_bg);
-        let prims = chart_prims(app, p, geo.z, wb, si, ci, ch);
-        paint_prims(&p.with_clip_rect(r.intersect(p.clip_rect())), r.min, &prims, geo.z);
-        done(start, r);
-    }
+    paint_charts(app, ui, grid, geo, wb, sh, &mut done);
     paint_slicers(p, geo, wb, si, sh);
     // Form controls sit above every other object.
     let hover = p.ctx().input(|i| i.pointer.hover_pos()).map(|h| geo.mirror_pos(h)).filter(|h| geo.in_cells(*h));
@@ -458,6 +469,67 @@ pub(crate) fn paint_objects(app: &SheetApp, p: &Painter, geo: &Geo, wb: &Arc<Wor
         done(start, r);
     }
     painted
+}
+
+fn paint_charts(
+    app: &SheetApp,
+    ui: &egui::Ui,
+    grid: &egui::Response,
+    geo: &Geo,
+    wb: &Arc<Workbook>,
+    sh: &Sheet,
+    done: &mut impl FnMut(egui::layers::ShapeIdx, Rect),
+) {
+    let p = &ui.painter_at(geo.cells);
+    let si = wb.active_sheet();
+    let doc = app.session.active().map_or(0, |d| d.uid);
+    let inspect = app.editor.is_none()
+        && app.text_box_editor.is_none()
+        && app.dialog.is_none()
+        && app.message.is_none()
+        && app.session.draw_tool.is_empty()
+        && app.grid.drag == crate::grid::Drag::None
+        && !egui::Popup::is_any_open(ui.ctx());
+    let pointed_chart = (inspect && grid.contains_pointer())
+        .then(|| ui.input(|i| (!i.pointer.any_down()).then(|| i.pointer.hover_pos().or(i.pointer.interact_pos())).flatten()))
+        .flatten()
+        .and_then(|pointer| {
+            let (object, _) = hit(app, geo, sh, geo.mirror_pos(pointer))?;
+            (object.kind == ObjKind::Chart).then_some((object.id, pointer))
+        });
+    let mut inspect_by_key = inspect && grid.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F6));
+    for (ci, ch) in sh.charts.iter().enumerate() {
+        let r = anchor_rect(geo, sh, &ch.anchor);
+        if !r.intersects(p.clip_rect()) {
+            continue;
+        }
+        let start = p.add(egui::Shape::Noop);
+        // Soft shadow + white card.
+        p.rect_filled(r.translate(vec2(0.0, 1.5)), 2.0, Color32::from_black_alpha(18));
+        p.rect_filled(r, 0.0, Tokens::get(p.ctx()).grid_bg);
+        let rendered = chart_prims(app, p, geo.z, wb, si, ci, ch);
+        let chart_painter = p.with_clip_rect(r.intersect(p.clip_rect()));
+        paint_prims(&chart_painter, r.min, &rendered.prims, geo.z);
+        if inspect {
+            InspectChart {
+                ui,
+                grid,
+                painter: &chart_painter,
+                chart: ch,
+                points: &rendered.points,
+                workbook: wb,
+                sheet: si,
+                id: ui.make_persistent_id(("chart_points", doc, si, ch.id)),
+                rect: r,
+                screen_rect: geo.mirror_rect(r),
+                zoom: geo.z,
+                pointer: pointed_chart.filter(|(id, _)| *id == ch.id).map(|(_, point)| point),
+                selected: app.selected_chart() == Some(ch.id) && pointed_chart.is_none_or(|(id, _)| id == ch.id),
+            }
+            .show(&mut inspect_by_key);
+        }
+        done(start, r);
+    }
 }
 
 /// Geometry of a slicer's parts within its screen rect.
@@ -804,7 +876,10 @@ fn rounded_rect_points(r: Rect, radius: f32) -> Vec<Pos2> {
 pub(crate) mod tests {
     use std::cell::Cell;
 
+    use egui_kittest::kittest::Queryable;
     use gridcraft_chart::Measure;
+    use gridcraft_engine::Session;
+    use serde_json::json;
 
     use super::*;
 
@@ -831,5 +906,114 @@ pub(crate) mod tests {
             out.textures_delta.clear();
         }
         assert!(checked);
+    }
+
+    #[test]
+    fn hovering_and_clicking_a_column_inspects_its_source_value() {
+        let mut h = chart_inspection_harness(true);
+        let at = data_mark_center(&h, 1, 0);
+        let details = "Series: Cost\nCategory: North\nValue: -12\nSource: Sheet1!C2";
+        h.input_mut().events.push(egui::Event::PointerMoved(at));
+        h.run_steps(3);
+        assert!(h.query_by_label(details).is_some());
+
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_steps(2);
+        }
+        h.input_mut().events.push(egui::Event::PointerMoved(pos2(10.0, 10.0)));
+        h.run_steps(3);
+        assert!(h.query_by_label(details).is_some(), "a click keeps the value visible");
+        assert!(h.state().selected_chart().is_some(), "the click still selects the chart");
+    }
+
+    #[test]
+    fn keyboard_focus_inspects_columns_and_escape_returns_to_the_grid() {
+        let mut h = chart_inspection_harness(false);
+        let key = |h: &mut egui_kittest::Harness<'static, SheetApp>, key| {
+            for pressed in [true, false] {
+                h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+                h.run_steps(2);
+            }
+        };
+        let grid_focus = h.ctx.memory(|m| m.focused()).unwrap();
+        key(&mut h, egui::Key::F6);
+        assert_ne!(h.ctx.memory(|m| m.focused()), Some(grid_focus));
+        assert!(h.query_by_label("Series: Sales\nCategory: North\nValue: 40\nSource: Sheet1!B2").is_some());
+        key(&mut h, egui::Key::ArrowRight);
+        assert!(h.query_by_label("Series: Sales\nCategory: South\nValue: 24\nSource: Sheet1!B3").is_some());
+        key(&mut h, egui::Key::Escape);
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(grid_focus));
+    }
+
+    #[test]
+    fn hovering_line_vertices_and_pie_sectors_shows_the_correct_category() {
+        for kind in ["line", "pie", "doughnut"] {
+            let mut h = chart_inspection_harness_for(false, kind);
+            for (point, details) in [
+                (0, "Series: Sales\nCategory: North\nValue: 40\nSource: Sheet1!B2"),
+                (1, "Series: Sales\nCategory: South\nValue: 24\nSource: Sheet1!B3"),
+            ] {
+                let at = data_mark_center(&h, 0, point);
+                h.input_mut().events.push(egui::Event::PointerMoved(at));
+                h.run_steps(3);
+                assert!(h.query_by_label(details).is_some(), "{kind}, point {point}");
+            }
+        }
+    }
+
+    /// A small in-code workbook with adjacent series and a negative column.
+    fn chart_inspection_harness(rtl: bool) -> egui_kittest::Harness<'static, SheetApp> {
+        chart_inspection_harness_for(rtl, "column")
+    }
+
+    fn chart_inspection_harness_for(rtl: bool, kind: &str) -> egui_kittest::Harness<'static, SheetApp> {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range":"A1", "values":[["Region","Sales","Cost"],["North",40,-12],["South",24,8]]})).unwrap();
+        let range = if matches!(kind, "pie" | "doughnut") { "A1:B3" } else { "A1:C3" };
+        s.execute("insert.chart", json!({"range":range,"type":kind,"at":"D2","width":300,"height":200})).unwrap();
+        let doc = s.doc_mut().unwrap();
+        Arc::make_mut(&mut doc.wb).sheet_mut(0).unwrap().right_to_left = rtl;
+        let mut h =
+            egui_kittest::Harness::builder().with_size(vec2(1050.0, 800.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+                |ui, app: &mut SheetApp| {
+                    app.logic(&ui.ctx().clone());
+                    app.ui(ui);
+                },
+                SheetApp::new(s, Default::default()),
+            );
+        h.run_steps(8);
+        h
+    }
+
+    fn data_mark_center(h: &egui_kittest::Harness<'static, SheetApp>, series: usize, point: usize) -> Pos2 {
+        let app = h.state();
+        let d = app.session.doc().unwrap();
+        let sh = d.wb.active().unwrap();
+        let ch = &sh.charts[0];
+        let geo = app.grid.geo.as_ref().unwrap();
+        let rect = geo.mirror_rect(anchor_rect(geo, sh, &ch.anchor));
+        let p = h.ctx.layer_painter(egui::LayerId::background());
+        let measure = EguiMeasure { painter: &p, z: geo.z };
+        let data = gridcraft_chart::resolve(&d.wb, 0, ch);
+        let mut marks = Vec::new();
+        gridcraft_chart::render_with_marks(ch, &data, ch.anchor.width, ch.anchor.height, &measure, &ChartLabels::default(), (&mut marks, &|s| s));
+        use gridcraft_chart::MarkGeometry;
+        let at = match marks.iter().find(|m| m.series == series && m.point == point).unwrap().geometry {
+            MarkGeometry::Rect([x, y, w, h]) => vec2(x + w / 2.0, y + h / 2.0),
+            MarkGeometry::Point { center: [x, y], .. } => vec2(x, y),
+            MarkGeometry::Wedge { center: [x, y], outer, inner, start, end } => {
+                let a = (start + end) / 2.0;
+                vec2(x, y) + vec2(a.sin(), -a.cos()) * (outer + inner) / 2.0
+            }
+            MarkGeometry::Polygon(_) => panic!("unexpected data geometry"),
+        };
+        rect.min + at * geo.z
     }
 }

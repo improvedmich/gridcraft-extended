@@ -214,7 +214,7 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
     if crate::chartview::objects_hidden(&wb) {
         app.selected_object = None;
     }
-    let objects = crate::chartview::paint_objects(app, &painter.with_clip_rect(geo.cells), &geo, &wb, si, sh);
+    let objects = crate::chartview::paint_objects(app, ui, &resp, &geo, &wb, si, sh);
     paint_overlays(OverlayInput {
         app,
         ui,

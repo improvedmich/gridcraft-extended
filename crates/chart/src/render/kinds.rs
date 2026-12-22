@@ -4,8 +4,8 @@ use super::frame::{Bx, CatAxis, Labels, ValAxis, frame, on, value_range};
 use super::legend::{cat_label, pareto_line_color, point_color};
 use super::lines::decimate;
 use super::{
-    AXIS, Chart, ChartData, Ctx, DOWN, Fmt, GRID, HAlign, LABEL_SIZE, MAX_LABELS, MAX_LINE_PTS, MAX_MARKERS, MAX_SERIES, MAX_WEDGES, Prim,
-    QuartileMethod, Rgba, STOCK, Scale, SeriesData, TAU, TEXT, UP, VAlign, WHITE, clean, nice_scale,
+    AXIS, Chart, ChartData, Ctx, DOWN, Fmt, GRID, HAlign, LABEL_SIZE, MAX_LABELS, MAX_LINE_PTS, MAX_MARKERS, MAX_SERIES, MAX_WEDGES, MarkGeometry,
+    Prim, QuartileMethod, Rgba, STOCK, Scale, SeriesData, TAU, TEXT, UP, VAlign, WHITE, clean, nice_scale,
 };
 
 // ---------------------------------------------------------------- per-pixel merging
@@ -16,6 +16,7 @@ use super::{
 #[derive(Clone, Copy)]
 struct Run {
     first: [f32; 4],
+    point: usize,
     a0: f32,
     a1: f32,
     lo: f32,
@@ -25,6 +26,11 @@ struct Run {
 }
 
 impl Run {
+    /// A merged approximation does not identify any one of the source points it covers.
+    fn point(&self) -> Option<usize> {
+        (!self.merged).then_some(self.point)
+    }
+
     /// A rectangle `len` long along the category axis: the first one as it was, or the merged
     /// extent. `horizontal` runs the category axis down the chart (a funnel's rows).
     fn rect(&self, ctx: &mut Ctx, len: f32, horizontal: bool, fill: Rgba, stroke: Option<(Rgba, f32)>) {
@@ -78,8 +84,15 @@ impl<const N: usize> PixelRuns<N> {
     }
     /// Adds a shape of `style` starting at `a` along the axis and spanning `lo..hi` across it;
     /// `first` is the shape's own geometry for `draw`.
-    fn add(&mut self, ctx: &mut Ctx, style: usize, first: [f32; 4], (a, lo, hi): (f32, f32, f32), draw: &impl Fn(&mut Ctx, usize, &Run)) {
-        let run = Run { first, a0: a, a1: a, lo, hi, merged: false };
+    fn add(
+        &mut self,
+        ctx: &mut Ctx,
+        (style, point): (usize, usize),
+        first: [f32; 4],
+        (a, lo, hi): (f32, f32, f32),
+        draw: &impl Fn(&mut Ctx, usize, &Run),
+    ) {
+        let run = Run { first, point, a0: a, a1: a, lo, hi, merged: false };
         if !self.merge {
             draw(ctx, style, &run);
             return;
@@ -179,7 +192,11 @@ pub(super) fn histogram(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
     for (b, c) in counts.iter().enumerate() {
         let top = plot.bottom() - ys.frac(*c as f64) * plot.h;
         let x = plot.x + b as f32 * cw;
-        ctx.rect(x, top, cw, plot.bottom() - top, s.color, Some((WHITE, 0.75)));
+        let h = plot.bottom() - top;
+        ctx.rect(x, top, cw, h, s.color, Some((WHITE, 0.75)));
+        if h > 0.0 && ctx.wants_marks() {
+            ctx.mark_summary(0, b, MarkGeometry::Rect([x, top, cw, h]), format!("{}\n{}: {c}", labels[b], ctx.label("Count")));
+        }
         if chart.data_labels {
             ctx.text(x + cw / 2.0, top - 2.0, &c.to_string(), LABEL_SIZE, TEXT, (HAlign::Center, VAlign::Bottom));
         }
@@ -195,12 +212,12 @@ pub(super) fn pareto(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
     // With no category range Excel charts a Pareto's numbers in histogram bins (the Pareto page:
     // "If you select two columns of numbers ... Excel charts your data in bins").
     let binned = chart.series.first().is_some_and(|x| x.categories.is_none());
-    let (labels, vals): (Vec<String>, Vec<f64>) = if binned {
+    let (labels, entries): (Vec<_>, Vec<_>) = if binned {
         let raw: Vec<f64> = s.values.iter().flatten().copied().collect();
         let Some((labels, counts)) = histogram_bins(&raw, &f) else { return };
         let mut items: Vec<(String, f64)> = labels.into_iter().zip(counts.into_iter().map(|c| c as f64)).collect();
         items.sort_by(|a, b| b.1.total_cmp(&a.1));
-        items.into_iter().unzip()
+        items.into_iter().map(|(label, v)| (label, (v, None))).unzip()
     } else {
         let n = data.categories.len().max(s.values.len());
         if n == 0 {
@@ -208,34 +225,35 @@ pub(super) fn pareto(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
         }
         // Excel groups equal categories and sums their values before sorting (the Pareto doc's
         // "groups the same categories and sums the corresponding numbers").
-        let mut groups: Vec<(String, f64)> = Vec::new();
+        let mut groups: Vec<(String, (f64, Option<usize>))> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         for j in 0..n {
             let label = cat_label(data, j);
-            let v = s.values.get(j).copied().flatten().unwrap_or(0.0);
+            let v = s.values.get(j).copied().flatten();
             match index.get(label.as_ref()) {
                 Some(&i) => {
-                    if let Some(g) = groups.get_mut(i) {
-                        g.1 += v;
+                    if let Some((_, (sum, source))) = groups.get_mut(i) {
+                        *sum += v.unwrap_or(0.0);
+                        *source = None;
                     }
                 }
                 None => {
                     let label = label.into_owned();
                     index.insert(label.clone(), groups.len());
-                    groups.push((label, v));
+                    groups.push((label, (v.unwrap_or(0.0), v.map(|_| j))));
                 }
             }
         }
         // Largest first; a stable sort keeps first-appearance order for equal sums.
-        groups.sort_by(|a, b| b.1.total_cmp(&a.1));
+        groups.sort_by(|(_, a), (_, b)| b.0.total_cmp(&a.0));
         groups.into_iter().unzip()
     };
     let n = labels.len();
     if n == 0 {
         return;
     }
-    let hi = vals.iter().copied().fold(0.0f64, f64::max);
-    let lo = vals.iter().copied().fold(0.0f64, f64::min);
+    let hi = entries.iter().map(|&(v, _)| v).fold(0.0f64, f64::max);
+    let lo = entries.iter().map(|&(v, _)| v).fold(0.0f64, f64::min);
     let ys = nice_scale(lo, hi, true);
     let pct = Fmt::new("0%");
     let value_fmt = if binned { Fmt::new("General") } else { Fmt::new(&s.number_format) };
@@ -254,34 +272,49 @@ pub(super) fn pareto(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
     if !plot.ok() {
         return;
     }
-    let total: f64 = vals.iter().copied().sum();
+    let total: f64 = entries.iter().map(|&(v, _)| v).sum();
     // A cumulative percentage is only meaningful when every category is nonnegative. The binned
     // path counts values, so its counts always are.
-    let cumulative = total.is_finite() && total != 0.0 && (binned || vals.iter().all(|v| *v >= 0.0));
+    let cumulative = total.is_finite() && total != 0.0 && (binned || entries.iter().all(|&(v, _)| v >= 0.0));
     let cw = plot.w / n as f32;
     let bw = (cw * 0.72).clamp(1.0, 120.0);
     let y0 = plot.bottom() - ys.frac(0.0) * plot.h;
     let mut pts = Vec::with_capacity(n);
     let mut cum = 0.0;
+    let bar_summary = |ctx: &Ctx, j: usize| {
+        let v = value_fmt.format(entries[j].0, None);
+        let name = ctx.label(if binned { "Count" } else { "Value" });
+        format!("{}\n{name}: {v}", labels[j])
+    };
     // Columns closer than a pixel are merged per pixel column (every one touches the zero line, rising from it or hanging below it).
     let mut runs = PixelRuns::<1>::new(ctx, cw);
-    let draw = |ctx: &mut Ctx, _: usize, r: &Run| r.rect(ctx, bw, false, s.color, None);
-    for (j, v) in vals.iter().enumerate() {
+    let draw = |ctx: &mut Ctx, _: usize, r: &Run| {
+        r.rect(ctx, bw, false, s.color, None);
+        if let Some(j) = r.point().filter(|_| ctx.wants_marks()) {
+            let geometry = MarkGeometry::Rect(r.first);
+            if let Some(source) = entries[j].1 {
+                ctx.mark(0, source, geometry);
+            } else {
+                ctx.mark_summary(0, j, geometry, bar_summary(ctx, j));
+            }
+        }
+    };
+    for (j, &(v, _)) in entries.iter().enumerate() {
         let x = plot.x + (j as f32 + 0.5) * cw;
-        let yv = plot.bottom() - ys.frac(*v) * plot.h;
+        let yv = plot.bottom() - ys.frac(v) * plot.h;
         let (left, top, h) = (x - bw / 2.0, yv.min(y0), (y0 - yv).abs().max(0.5));
         runs.at(ctx, x, &draw);
-        runs.add(ctx, 0, [left, top, bw, h], (left, top, top + h), &draw);
+        runs.add(ctx, (0, j), [left, top, bw, h], (left, top, top + h), &draw);
         if chart.data_labels && n <= MAX_LABELS {
-            let t = value_fmt.format(*v, None);
-            if *v >= 0.0 {
+            let t = value_fmt.format(v, None);
+            if v >= 0.0 {
                 runs.label(ctx, (x, yv.min(y0) - 2.0), t, VAlign::Bottom);
             } else {
                 runs.label(ctx, (x, yv.max(y0) + 2.0), t, VAlign::Top);
             }
         }
         if cumulative {
-            cum += *v;
+            cum += v;
             let frac = (cum / total).clamp(0.0, 1.0) as f32;
             pts.push([x, plot.bottom() - frac * plot.h]);
         }
@@ -292,8 +325,13 @@ pub(super) fn pareto(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
         // Keep the line and markers bounded on category-heavy charts, as the other renderers do.
         let markers: Vec<[f32; 2]> = if cw >= 3.0 { pts.iter().take(MAX_MARKERS).copied().collect() } else { Vec::new() };
         ctx.line(decimate(pts, MAX_LINE_PTS), color, 1.5);
-        for p in markers {
+        for (j, p) in markers.into_iter().enumerate() {
             ctx.out.push(Prim::Circle { cx: p[0], cy: p[1], r: 2.0, fill: Some(color), stroke: Some((WHITE, 0.75)) });
+            if ctx.wants_marks() {
+                let frac = f64::from((plot.bottom() - p[1]) / plot.h);
+                let text = format!("{}\n{}: {}", bar_summary(ctx, j), ctx.label("Cumulative %"), pct.format(frac, None));
+                ctx.mark_summary(0, j, MarkGeometry::Point { center: p, radius: 2.0 }, text);
+            }
         }
     }
 }
@@ -343,13 +381,25 @@ pub(super) fn waterfall(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
     // The merged extents approximate the source bars. Down can paint over Up
     // where the extents overlap within a column, regardless of source order.
     let mut runs = PixelRuns::<3>::new(ctx, cw);
-    let draw = |ctx: &mut Ctx, kind: usize, r: &Run| r.rect(ctx, bw, false, color(kind), None);
+    let draw = |ctx: &mut Ctx, kind: usize, r: &Run| {
+        r.rect(ctx, bw, false, color(kind), None);
+        if let Some(j) = r.point() {
+            let geometry = MarkGeometry::Rect(r.first);
+            let source = s.values.get(j).copied().flatten();
+            if source.is_some_and(|v| kind != 0 || v != 0.0) {
+                ctx.mark(0, j, geometry);
+            } else if kind == 0 && ctx.wants_marks() {
+                let label = if j < cats { cat_label(data, j) } else { ctx.label("Total").into() };
+                ctx.mark_summary(0, j, geometry, format!("{label}\n{}: {}", ctx.label("Value"), f.format(bars[j].1, None)));
+            }
+        }
+    };
     for (j, (b, t, kind)) in bars.iter().enumerate() {
         let x = plot.x + (j as f32 + 0.5) * cw - bw / 2.0;
         let (yb, yt) = (vy(*b), vy(*t));
         let (top, h) = (yb.min(yt), (yb - yt).abs().max(0.5));
         runs.at(ctx, x + bw / 2.0, &draw);
-        runs.add(ctx, usize::from(*kind), [x, top, bw, h], (x, top, top + h), &draw);
+        runs.add(ctx, (usize::from(*kind), j), [x, top, bw, h], (x, top, top + h), &draw);
         // Keep the connector spacing independent of mark merging.
         if j + 1 < bars.len() && ncat <= 500 && cw >= 1.0 {
             ctx.out.push(Prim::Line { pts: vec![[x + bw, yt], [x + cw, yt]], color: AXIS, width: 0.75, dash: true });
@@ -386,14 +436,19 @@ pub(super) fn funnel(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
     let show = slot >= LABEL_SIZE * 0.9;
     // Rows closer than a pixel are merged per pixel row: the bars are centred, so the widest covers the rest.
     let mut runs = PixelRuns::<1>::new(ctx, slot);
-    let draw = |ctx: &mut Ctx, _: usize, r: &Run| r.rect(ctx, bh, true, s.color, None);
+    let draw = |ctx: &mut Ctx, _: usize, r: &Run| {
+        r.rect(ctx, bh, true, s.color, None);
+        if let Some(j) = r.point() {
+            ctx.mark(0, j, MarkGeometry::Rect(r.first));
+        }
+    };
     for (j, v) in vals.iter().enumerate() {
         let bw = (*v / max) as f32 * plot.w;
         let x = plot.x + (plot.w - bw) / 2.0;
         let y = plot.y + j as f32 * slot + (slot - bh) / 2.0;
         runs.at(ctx, y, &draw);
         if bw > 0.0 {
-            runs.add(ctx, 0, [x, y, bw, bh], (y, x, x + bw), &draw);
+            runs.add(ctx, (0, j), [x, y, bw, bh], (y, x, x + bw), &draw);
         }
         if show {
             let yc = y + bh / 2.0;
@@ -433,6 +488,13 @@ struct Ring {
     outer: f32,
     inner: f32,
     stroke: Option<(Rgba, f32)>,
+}
+
+impl Ring {
+    fn geometry(&self, a0: f32, sweep: f32) -> MarkGeometry {
+        let start = a0.rem_euclid(TAU);
+        MarkGeometry::Wedge { center: [self.cx, self.cy], outer: self.outer, inner: self.inner, start, end: start + sweep }
+    }
 }
 
 /// A wedge of `ring`, split at 12 o'clock when it crosses the end of the circle.
@@ -490,24 +552,32 @@ pub(super) fn pie(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx, inne
     let min_sweep = f64::from(MIN_SLICE_SWEEP);
     let mut labels = Vec::new();
     // Slices too thin to draw alone (1e-4 radians or less) are drawn together, up to a pixel of
-    // arc at a time, in the colour of the largest one: start angle, sweep, largest slice, its value.
+    // arc at a time, in the colour of the largest one: start angle, sweep, largest slice, its value,
+    // and the number of positive slices in the group.
     // Such a group gets no separator: a white outline wider than the group would hide its fill.
-    let mut thin: Option<(f64, f64, usize, f64)> = None;
+    let mut thin: Option<(f64, f64, usize, f64, usize)> = None;
     let thin_ring = Ring { stroke: None, ..ring };
-    let draw_thin = |ctx: &mut Ctx, t: Option<(f64, f64, usize, f64)>| {
+    let draw_thin = |ctx: &mut Ctx, t: Option<(f64, f64, usize, f64, usize)>| {
         // Even a small angle can span a pixel at a large radius.
-        if let Some((a0, sweep, j, _)) = t
+        if let Some((a0, sweep, j, _, count)) = t
             && (sweep > min_sweep || sweep * f64::from(r) >= 1.0)
         {
             wedge(ctx, &thin_ring, a0 as f32, sweep as f32, point_color(data, j));
+            let geometry = ring.geometry(a0 as f32, sweep as f32);
+            if count == 1 {
+                ctx.mark(0, j, geometry);
+            } else if ctx.wants_marks() {
+                ctx.mark_summary(0, j, geometry, format!("{}: {count}", ctx.label("Slices")));
+            }
         }
     };
     for (j, v) in vals.iter().enumerate() {
         let sweep = *v / total * tau;
         if sweep <= min_sweep {
             if sweep > 0.0 {
-                let t = thin.get_or_insert((a, 0.0, j, *v));
+                let t = thin.get_or_insert((a, 0.0, j, *v, 0));
                 t.1 += sweep;
+                t.4 += 1;
                 if *v > t.3 {
                     (t.2, t.3) = (j, *v);
                 }
@@ -519,6 +589,7 @@ pub(super) fn pie(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx, inne
             draw_thin(ctx, thin.take());
             let fill = point_color(data, j);
             wedge(ctx, &ring, a as f32, sweep as f32, fill);
+            ctx.mark(0, j, ring.geometry(a as f32, sweep as f32));
             if (chart.data_labels || names) && vals.len() <= MAX_LABELS {
                 let t = if names { cat_label(data, j).into_owned() } else { f.format(s.values.get(j).copied().flatten().unwrap_or(0.0), None) };
                 let mid = (a + sweep / 2.0) as f32;
@@ -562,7 +633,7 @@ pub(super) fn doughnut(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx)
     // Only rings with a pixel of band are drawn, and the wedge budget is shared across them in
     // drawing order: the innermost ring (the first series) gets its slices first, and the outer
     // rings are capped instead of the series × category product growing without bound.
-    let rings: Vec<(&SeriesData, f32, f32)> = data
+    let rings: Vec<(usize, &SeriesData, f32, f32)> = data
         .series
         .iter()
         .take(nser)
@@ -570,16 +641,16 @@ pub(super) fn doughnut(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx)
         .filter_map(|(si, s)| {
             let outer = (r - (nser - 1 - si) as f32 * band).min(r);
             let inner = (r - (nser - si) as f32 * band).max(ri);
-            (outer - inner >= 1.0).then_some((s, outer, inner))
+            (outer - inner >= 1.0).then_some((si, s, outer, inner))
         })
         .collect();
     let mut budget = MAX_WEDGES;
     let mut labels = Vec::new();
-    for (k, (s, outer, inner)) in rings.iter().enumerate() {
+    for (k, &(si, s, outer, inner)) in rings.iter().enumerate() {
         // The white separator is 1.5 units wide, wider than a one-pixel band: on a thin ring it
         // would paint over the fill of this ring and its neighbour, so such rings keep only fill.
         let stroke = if outer - inner > 1.0 { Some((WHITE, 1.5)) } else { None };
-        let ring = Ring { cx, cy, outer: *outer, inner: *inner, stroke };
+        let ring = Ring { cx, cy, outer, inner, stroke };
         let vals: Vec<f64> = s.values.iter().map(|v| v.map(f64::abs).unwrap_or(0.0)).collect();
         let cap = (budget / (rings.len() - k)).max(1);
         let slices = largest_slices(&vals, cap);
@@ -596,6 +667,7 @@ pub(super) fn doughnut(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx)
             if sweep > MIN_SLICE_SWEEP {
                 let fill = point_color(data, j);
                 wedge(ctx, &ring, a, sweep, fill);
+                ctx.mark(si, j, ring.geometry(a, sweep));
                 if chart.data_labels && n <= MAX_LABELS {
                     let t = f.format(s.values.get(j).copied().flatten().unwrap_or(0.0), None);
                     let mid = a + sweep / 2.0;
@@ -697,6 +769,7 @@ pub(super) fn treemap(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) 
     for (j, v, b) in squarify(&items, area) {
         let fill = point_color(data, j);
         ctx.rect(b.x, b.y, b.w, b.h, fill, Some((WHITE, 1.5)));
+        ctx.mark(0, j, MarkGeometry::Rect([b.x, b.y, b.w, b.h]));
         if b.w > 24.0 && b.h > LABEL_SIZE * 1.6 {
             let name = ctx.fit(&cat_label(data, j), LABEL_SIZE, b.w - 8.0);
             ctx.text(b.x + 4.0, b.y + 4.0, &name, LABEL_SIZE, on(fill), (HAlign::Left, VAlign::Top));
@@ -768,8 +841,16 @@ pub(super) fn radar(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
         let t = ctx.fit(labels.get(j).map(String::as_str).unwrap_or(""), LABEL_SIZE, lw.max(20.0));
         ctx.text(p[0], p[1], &t, LABEL_SIZE, TEXT, (align, valign));
     }
-    for s in &data.series {
+    for (i, s) in data.series.iter().enumerate() {
         let mut pts: Vec<[f32; 2]> = (0..ncat).map(|j| pt(ang(j), sc.frac(s.values.get(j).copied().flatten().unwrap_or(sc.min)) * r)).collect();
+        for (j, (&center, v)) in pts.iter().zip(&s.values).enumerate() {
+            if !ctx.wants_marks() {
+                break;
+            }
+            if v.is_some() {
+                ctx.mark(i, j, MarkGeometry::Point { center, radius: 2.0 });
+            }
+        }
         if let Some(p) = pts.first().copied() {
             pts.push(p);
         }
@@ -779,7 +860,7 @@ pub(super) fn radar(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
 
 // ---------------------------------------------------------------- box & whisker
 
-fn quantile(sorted: &[f64], q: f64, method: QuartileMethod) -> f64 {
+fn quantile(sorted: &[(usize, f64)], q: f64, method: QuartileMethod) -> f64 {
     let n = sorted.len();
     if n == 0 {
         return 0.0;
@@ -791,8 +872,8 @@ fn quantile(sorted: &[f64], q: f64, method: QuartileMethod) -> f64 {
     };
     let i = pos.floor() as usize;
     let frac = pos - i as f64;
-    let a = sorted.get(i).copied().unwrap_or(0.0);
-    let b = sorted.get(i + 1).copied().unwrap_or(a);
+    let a = sorted.get(i).map_or(0.0, |p| p.1);
+    let b = sorted.get(i + 1).map_or(a, |p| p.1);
     a + (b - a) * frac
 }
 
@@ -810,31 +891,62 @@ pub(super) fn box_whisker(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: 
     let bw = (cw * 0.4).min(80.0);
     let vy = |v: f64| plot.bottom() - ys.frac(v) * plot.h;
     for (i, s) in data.series.iter().enumerate() {
-        let mut v: Vec<f64> = s.values.iter().flatten().copied().collect();
+        let mut v: Vec<(usize, f64)> = s.values.iter().enumerate().filter_map(|(j, v)| v.map(|v| (j, v))).collect();
         if v.is_empty() {
             continue;
         }
-        v.sort_by(f64::total_cmp);
+        v.sort_by(|a, b| a.1.total_cmp(&b.1));
         let method = chart.series.get(i).map(|s| s.quartiles).unwrap_or_default();
         let (q1, med, q3) = (quantile(&v, 0.25, method), quantile(&v, 0.5, method), quantile(&v, 0.75, method));
         let iqr = q3 - q1;
         let (flo, fhi) = (q1 - 1.5 * iqr, q3 + 1.5 * iqr);
-        let wlo = v.iter().copied().find(|x| *x >= flo).unwrap_or(q1);
-        let whi = v.iter().rev().copied().find(|x| *x <= fhi).unwrap_or(q3);
-        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        let wlo = v.iter().map(|p| p.1).find(|x| *x >= flo).unwrap_or(q1);
+        let whi = v.iter().rev().map(|p| p.1).find(|x| *x <= fhi).unwrap_or(q3);
+        let mean = v.iter().map(|p| p.1).sum::<f64>() / v.len() as f64;
         let c = plot.x + (i as f32 + 0.5) * cw;
         ctx.vline(c, vy(whi), vy(q3), s.color, 1.25);
         ctx.vline(c, vy(q1), vy(wlo), s.color, 1.25);
         ctx.hline(c - bw / 4.0, c + bw / 4.0, vy(whi), s.color, 1.25);
         ctx.hline(c - bw / 4.0, c + bw / 4.0, vy(wlo), s.color, 1.25);
         let (yt, yb) = (vy(q3), vy(q1));
-        ctx.rect(c - bw / 2.0, yt, bw, (yb - yt).max(0.5), s.color, None);
+        let h = (yb - yt).max(0.5);
+        ctx.rect(c - bw / 2.0, yt, bw, h, s.color, None);
         ctx.hline(c - bw / 2.0, c + bw / 2.0, vy(med), WHITE, 1.5);
         let (mx, my, d) = (c, vy(mean), 3.0);
         ctx.line(vec![[mx - d, my - d], [mx + d, my + d]], WHITE, 1.25);
         ctx.line(vec![[mx - d, my + d], [mx + d, my - d]], WHITE, 1.25);
-        for o in v.iter().filter(|x| **x < flo || **x > fhi).take(MAX_MARKERS) {
-            ctx.out.push(Prim::Circle { cx: c, cy: vy(*o), r: 2.5, fill: None, stroke: Some((s.color, 1.0)) });
+        if ctx.wants_marks() {
+            let f = Fmt::new(&s.number_format);
+            let text =
+                [("Lower whisker", wlo), ("First quartile", q1), ("Median", med), ("Third quartile", q3), ("Upper whisker", whi), ("Mean", mean)]
+                    .map(|(name, v)| format!("{}: {}", ctx.label(name), f.format(v, None)))
+                    .join("\n");
+            // Include the two thin whiskers without treating the empty space to their sides as a mark.
+            let l = c - bw / 2.0;
+            let r = c + bw / 2.0;
+            let hw = (bw / 4.0).min(2.0);
+            let (whi, wlo) = ((vy(whi) - 0.625).min(yt), (vy(wlo) + 0.625).max(yt + h));
+            let b = yt + h;
+            let outline = vec![
+                [l, yt],
+                [c - hw, yt],
+                [c - hw, whi],
+                [c + hw, whi],
+                [c + hw, yt],
+                [r, yt],
+                [r, b],
+                [c + hw, b],
+                [c + hw, wlo],
+                [c - hw, wlo],
+                [c - hw, b],
+                [l, b],
+            ];
+            ctx.mark_summary(i, usize::MAX, MarkGeometry::Polygon(outline), text);
+        }
+        for &(j, o) in v.iter().filter(|&&(_, x)| x < flo || x > fhi).take(MAX_MARKERS) {
+            let y = vy(o);
+            ctx.out.push(Prim::Circle { cx: c, cy: y, r: 2.5, fill: None, stroke: Some((s.color, 1.0)) });
+            ctx.mark(i, j, MarkGeometry::Point { center: [c, y], radius: 2.5 });
         }
     }
 }
@@ -863,6 +975,7 @@ pub(super) fn stock(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
         _ => (ser(0), ser(1), ser(2), ser(3)),
     };
     let get = |s: Option<&SeriesData>, j: usize| s.and_then(|s| s.values.get(j).copied().flatten());
+    let stock_fields = [("Open", open), ("High", high), ("Low", low), ("Close", close)];
     let cw = plot.w / ncat as f32;
     let tick = (cw * 0.25).max(1.0);
     let vy = |v: f64| plot.bottom() - ys.frac(v) * plot.h;
@@ -896,26 +1009,51 @@ pub(super) fn stock(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
             }),
             _ => ctx.out.push(Prim::Circle { cx: x, cy: y, r: 2.5, fill: Some(STOCK), stroke: None }),
         }
+        let Some(j) = r.point().filter(|_| ctx.wants_marks()) else { return };
+        let geometry = match style {
+            HIGH_LOW => MarkGeometry::Rect([x - 0.625, y.min(w) - 0.625, 1.25, (y - w).abs() + 1.25]),
+            RISE | FALL => MarkGeometry::Rect(r.first),
+            TICK => MarkGeometry::Rect([x - 0.625, w - 0.625, y - x + 1.25, 1.25]),
+            _ => MarkGeometry::Point { center: [x, y], radius: 2.5 },
+        };
+        if style == TICK || style == DOT {
+            let si = match data.series.len() {
+                0..=2 => 0,
+                3 => 2,
+                _ => 3,
+            };
+            ctx.mark(si, j, geometry);
+        } else {
+            use std::fmt::Write;
+
+            let mut text = cat_label(data, j).into_owned();
+            for (name, ser) in stock_fields {
+                if let Some((s, v)) = ser.and_then(|s| get(Some(s), j).map(|v| (s, v))) {
+                    let _ = write!(text, "\n{}: {}", ctx.label(name), Fmt::new(&s.number_format).format(v, None));
+                }
+            }
+            ctx.mark_summary(0, j, geometry, text);
+        }
     };
     for j in 0..ncat {
         let c = plot.x + (j as f32 + 0.5) * cw;
         runs.at(ctx, c, &draw);
         if let (Some(h), Some(l)) = (get(high, j), get(low, j)) {
             let (yh, yl) = (vy(h), vy(l));
-            runs.add(ctx, HIGH_LOW, [c, yh, yl, 0.0], (c, yh.min(yl), yh.max(yl)), &draw);
+            runs.add(ctx, (HIGH_LOW, j), [c, yh, yl, 0.0], (c, yh.min(yl), yh.max(yl)), &draw);
         }
         match (get(open, j), get(close, j)) {
             (Some(o), Some(cl)) => {
                 let (yo, yc) = (vy(o), vy(cl));
                 let (x, top, h) = (c - bw / 2.0, yo.min(yc), (yo - yc).abs().max(0.75));
-                runs.add(ctx, if cl >= o { RISE } else { FALL }, [x, top, bw, h], (x, top, top + h), &draw);
+                runs.add(ctx, (if cl >= o { RISE } else { FALL }, j), [x, top, bw, h], (x, top, top + h), &draw);
             }
             (None, Some(cl)) => {
                 let y = vy(cl);
                 if high.is_some() {
-                    runs.add(ctx, TICK, [c, c + tick, y, 0.0], (c, y - 0.625, y + 0.625), &draw);
+                    runs.add(ctx, (TICK, j), [c, c + tick, y, 0.0], (c, y - 0.625, y + 0.625), &draw);
                 } else {
-                    runs.add(ctx, DOT, [c, y, 0.0, 0.0], (c, y - 2.5, y + 2.5), &draw);
+                    runs.add(ctx, (DOT, j), [c, y, 0.0, 0.0], (c, y - 2.5, y + 2.5), &draw);
                 }
             }
             _ => {}
@@ -925,12 +1063,16 @@ pub(super) fn stock(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
 }
 
 #[cfg(test)]
+#[path = "kinds_mark_tests.rs"]
+mod mark_tests;
+
+#[cfg(test)]
 mod quartile_tests {
     use super::*;
 
     #[test]
     fn box_whisker_default_quartiles_are_exclusive() {
-        let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let values: Vec<_> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0].into_iter().enumerate().collect();
         assert_eq!(quantile(&values, 0.25, QuartileMethod::default()), 1.75);
         assert_eq!(quantile(&values, 0.5, QuartileMethod::default()), 3.5);
         assert_eq!(quantile(&values, 0.75, QuartileMethod::default()), 5.25);
@@ -948,6 +1090,7 @@ mod quartile_tests {
             (vec![1.], (1., 1.), (1., 1.)),
             (vec![], (0., 0.), (0., 0.)),
         ] {
+            let values: Vec<_> = values.into_iter().enumerate().collect();
             for (method, expected) in [(QuartileMethod::Exclusive, exclusive), (QuartileMethod::Inclusive, inclusive)] {
                 assert_eq!((quantile(&values, 0.25, method), quantile(&values, 0.75, method)), expected);
             }

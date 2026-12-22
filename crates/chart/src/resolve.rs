@@ -116,32 +116,57 @@ const CALC_FULL_SIZE_BOUNDED_CELLS: u64 = 1_048_576;
 /// no reference or already small enough. Values are read row by row, and calc trims only the
 /// bottom and right of a reference, so keeping `limit` rows keeps the first `limit` values.
 fn clipped_reference(wb: &Workbook, sheet: usize, formula: &str, limit: usize) -> Option<String> {
-    let (sh, mut r) = parse_ref(wb, sheet, formula)?;
+    let (sh, range) = parse_ref(wb, sheet, formula)?;
+    let r = clipped_range(wb, sh, range, limit);
+    let prefix = formula.rfind('!').and_then(|i| formula.get(..=i)).unwrap_or("");
+    (r != range).then(|| format!("{prefix}{r}"))
+}
+
+fn clipped_range(wb: &Workbook, sh: usize, mut r: RangeRef, limit: usize) -> RangeRef {
     let cells = u64::from(r.height()).saturating_mul(u64::from(r.width()));
     // calc trims a block that runs to the sheet's edge, and any block over a column's worth, to
     // the used range. Do it here, or the clipped block below would be read at its full size.
     let to_edge = r.end.row == MAX_ROWS - 1 || r.end.col == MAX_COLS - 1;
     let trimmed = cells > CALC_FULL_SIZE_CELLS && (to_edge || cells > CALC_FULL_SIZE_BOUNDED_CELLS);
-    let mut changed = false;
     if trimmed {
         let end = match wb.sheet(sh).and_then(|s| s.used_range()) {
             Some(u) => CellRef::new(r.end.row.min(u.end.row.max(r.start.row)), r.end.col.min(u.end.col.max(r.start.col))),
             None => r.start,
         };
-        changed = end != r.end;
         r = RangeRef::new(r.start, end);
     }
-    let prefix = formula.rfind('!').and_then(|i| formula.get(..=i)).unwrap_or("");
     let (h, w) = (u64::from(r.height()), u64::from(r.width()));
     if h.saturating_mul(w) > CALC_FULL_SIZE_CELLS {
         let keep = (limit as u64).max(CALC_FULL_SIZE_CELLS / w + 1);
-        if h > keep {
-            let end = CellRef::new(r.start.row.saturating_add(u32::try_from(keep).ok()?).saturating_sub(1), r.end.col);
+        if h > keep
+            && let Ok(keep) = u32::try_from(keep)
+        {
+            let end = CellRef::new(r.start.row.saturating_add(keep).saturating_sub(1), r.end.col);
             r = RangeRef::new(r.start, end);
-            changed = true;
         }
     }
-    changed.then(|| format!("{prefix}{r}"))
+    r
+}
+
+/// Maps a plotted value back to its cell for reference-backed series. The point order follows
+/// resolution: each area in turn, with rows first and columns within each row.
+pub fn series_value_source(wb: &Workbook, sheet: usize, chart: &Chart, series: usize, point: usize) -> Option<(usize, CellRef)> {
+    let mut offset = u64::try_from(point).ok()?;
+    let mut limit = points_per_series(chart.series.len());
+    if point >= limit {
+        return None;
+    }
+    for (sh, range) in wb.reference_areas(sheet, &chart.series.get(series)?.values)? {
+        let r = clipped_range(wb, sh, range, limit);
+        let width = u64::from(r.width());
+        let count = width * u64::from(r.height());
+        if offset < count {
+            return Some((sh, CellRef::new(r.start.row + u32::try_from(offset / width).ok()?, r.start.col + u32::try_from(offset % width).ok()?)));
+        }
+        offset -= count;
+        limit = limit.saturating_sub(usize::try_from(count).ok()?);
+    }
+    None
 }
 
 fn eval_list_in(wb: &Workbook, sheet: usize, formula: &str, limit: usize, depth: u32) -> Vec<Value> {

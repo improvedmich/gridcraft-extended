@@ -53,10 +53,67 @@ pub(crate) const MIN_BAR_PX: f32 = 0.25;
 /// ring shares this budget, so the innermost ring keeps its largest slices and the outer rings are
 /// capped instead of the chart dropping rings wholesale.
 pub(crate) const MAX_WEDGES: usize = 2_048;
+/// Bounds the optional hover metadata and per-frame hit scan for very dense charts.
+const MAX_INSPECTABLE_MARKS: usize = 32_768;
 
 struct Ctx<'a> {
     out: Vec<Prim>,
     m: &'a dyn Measure,
+    marks: Option<&'a mut Vec<DataMark>>,
+    translate: Option<&'a dyn Fn(&'static str) -> &'static str>,
+}
+
+/// Hit geometry in chart-local coordinates, matching the painted data.
+#[derive(Clone, Debug)]
+pub enum MarkGeometry {
+    Rect([f32; 4]),
+    Point {
+        center: [f32; 2],
+        radius: f32,
+    },
+    /// Angles measured clockwise from twelve o'clock.
+    Wedge {
+        center: [f32; 2],
+        outer: f32,
+        inner: f32,
+        start: f32,
+        end: f32,
+    },
+    Polygon(Vec<[f32; 2]>),
+}
+
+impl MarkGeometry {
+    /// Test the actual shape, rather than the bounding box of a wedge or polygon.
+    pub fn contains(&self, [x, y]: [f32; 2], point_slop: f32) -> bool {
+        match self {
+            Self::Rect([l, t, w, h]) => x >= *l && x <= l + w && y >= *t && y <= t + h,
+            Self::Point { center: [cx, cy], radius } => (x - cx).hypot(y - cy) <= radius.max(point_slop),
+            Self::Wedge { center: [cx, cy], outer, inner, start, end } => {
+                let (dx, dy) = (x - cx, y - cy);
+                let r = dx.hypot(dy);
+                r >= *inner && r <= *outer && (dx.atan2(-dy) - start).rem_euclid(TAU) <= (end - start).min(TAU)
+            }
+            Self::Polygon(pts) => {
+                let mut inside = false;
+                for ([ax, ay], [bx, by]) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+                    if (*ay > y) != (*by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax {
+                        inside = !inside;
+                    }
+                }
+                inside
+            }
+        }
+    }
+}
+
+/// An inspectable painted data item. Aggregates carry their own summary instead of
+/// incorrectly attributing a combined value to a single source cell.
+#[derive(Clone, Debug)]
+pub struct DataMark {
+    pub geometry: MarkGeometry,
+    pub series: usize,
+    pub point: usize,
+    pub summary: Option<String>,
 }
 
 #[cfg(test)]
@@ -64,6 +121,30 @@ struct Ctx<'a> {
 mod perf_tests;
 
 impl Ctx<'_> {
+    fn label(&self, english: &'static str) -> &'static str {
+        self.translate.map_or(english, |translate| translate(english))
+    }
+
+    fn wants_marks(&self) -> bool {
+        self.marks.as_ref().is_some_and(|marks| marks.len() < MAX_INSPECTABLE_MARKS)
+    }
+
+    fn mark(&mut self, series: usize, point: usize, geometry: MarkGeometry) {
+        if let Some(marks) = &mut self.marks
+            && marks.len() < MAX_INSPECTABLE_MARKS
+        {
+            marks.push(DataMark { geometry, series, point, summary: None });
+        }
+    }
+
+    fn mark_summary(&mut self, series: usize, point: usize, geometry: MarkGeometry, summary: String) {
+        if let Some(marks) = &mut self.marks
+            && marks.len() < MAX_INSPECTABLE_MARKS
+        {
+            marks.push(DataMark { geometry, series, point, summary: Some(summary) });
+        }
+    }
+
     fn tw(&self, s: &str, size: f32) -> f32 {
         let w = self.m.text_width(s, size, false);
         if w.is_finite() { w.max(0.0) } else { 0.0 }
@@ -223,11 +304,40 @@ pub fn render(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure) 
 
 /// [`render`] with interface strings supplied by the UI.
 pub fn render_with_labels(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, labels: &ChartLabels<'_>) -> Vec<Prim> {
+    render_chart(chart, data, w, h, m, labels, None)
+}
+
+/// Renders the same primitives and collects hit geometry for inspecting data items on screen.
+pub fn render_with_marks(
+    chart: &Chart,
+    data: &ChartData,
+    w: f32,
+    h: f32,
+    m: &dyn Measure,
+    labels: &ChartLabels<'_>,
+    inspection: (&mut Vec<DataMark>, &dyn Fn(&'static str) -> &'static str),
+) -> Vec<Prim> {
+    inspection.0.clear();
+    render_chart(chart, data, w, h, m, labels, Some(inspection))
+}
+
+type Inspection<'a> = (&'a mut Vec<DataMark>, &'a dyn Fn(&'static str) -> &'static str);
+
+fn render_chart(
+    chart: &Chart,
+    data: &ChartData,
+    w: f32,
+    h: f32,
+    m: &dyn Measure,
+    labels: &ChartLabels<'_>,
+    inspection: Option<Inspection<'_>>,
+) -> Vec<Prim> {
     if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 || w > 1e7 || h > 1e7 {
         return vec![];
     }
     let data = sanitized(data);
-    let mut ctx = Ctx { out: Vec::new(), m };
+    let (marks, translate) = inspection.map_or((None, None), |(marks, translate)| (Some(marks), Some(translate)));
+    let mut ctx = Ctx { out: Vec::new(), m, marks, translate };
     ctx.out.push(Prim::Rect { x: 0.0, y: 0.0, w, h, fill: Some(WHITE), stroke: Some((GRID, 1.0)), radius: 0.0 });
     let pad = (w.min(h) * 0.04).clamp(2.0, 10.0);
     let mut area = Bx { x: pad, y: pad, w: w - 2.0 * pad, h: h - 2.0 * pad };

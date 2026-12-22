@@ -1,28 +1,34 @@
 use super::frame::Bx;
-use super::{Ctx, MAX_LINE_PTS, MAX_MARKERS, Prim, Rgba, WHITE};
+use super::{Ctx, MAX_LINE_PTS, MAX_MARKERS, MarkGeometry, Prim, Rgba, WHITE};
 use std::collections::HashSet;
 
 // ---------------------------------------------------------------- helpers
 
 /// Reduces a long polyline to first/min/max/last per pixel column.
 pub(super) fn decimate(pts: Vec<[f32; 2]>, max: usize) -> Vec<[f32; 2]> {
+    decimate_by(pts, max, |p| *p)
+}
+
+/// The same decimation can carry point indices alongside the displayed coordinates.
+fn decimate_by<T: Copy>(pts: Vec<T>, max: usize, pos: impl Fn(&T) -> [f32; 2]) -> Vec<T> {
     if pts.len() <= max {
         return pts;
     }
     let mut out = Vec::with_capacity(max * 2);
     let mut i = 0;
     while let Some(p) = pts.get(i) {
-        let col = p[0].floor();
+        let col = pos(p)[0].floor();
         let (start, mut mn, mut mx) = (i, i, i);
         let mut k = i + 1;
         while let Some(q) = pts.get(k) {
+            let q = pos(q);
             if q[0].floor() != col {
                 break;
             }
-            if pts.get(mn).is_some_and(|m| q[1] < m[1]) {
+            if pts.get(mn).is_some_and(|m| q[1] < pos(m)[1]) {
                 mn = k;
             }
-            if pts.get(mx).is_some_and(|m| q[1] > m[1]) {
+            if pts.get(mx).is_some_and(|m| q[1] > pos(m)[1]) {
                 mx = k;
             }
             k += 1;
@@ -43,9 +49,9 @@ pub(super) fn decimate(pts: Vec<[f32; 2]>, max: usize) -> Vec<[f32; 2]> {
     if out.len() > max * 4 {
         let step = out.len() / (max * 2) + 1;
         let last = out.last().copied();
-        let mut s: Vec<[f32; 2]> = out.into_iter().step_by(step).collect();
+        let mut s: Vec<T> = out.into_iter().step_by(step).collect();
         if let Some(l) = last
-            && s.last() != Some(&l)
+            && s.last().map(&pos) != Some(pos(&l))
         {
             s.push(l);
         }
@@ -56,16 +62,17 @@ pub(super) fn decimate(pts: Vec<[f32; 2]>, max: usize) -> Vec<[f32; 2]> {
 
 /// Decimates the top and baseline of an area chart together at the same horizontal indices so
 /// `area_mesh`'s paired vertical-strip topology (`pts[i]` ↔ `pts[2n - 1 - i]`) is preserved.
-pub(super) fn decimate_area(top: Vec<[f32; 2]>, base: Vec<[f32; 2]>, max: usize) -> Vec<[f32; 2]> {
+/// The optional index list identifies retained pairs; `None` means no pairs were removed.
+pub(super) fn decimate_area(top: Vec<[f32; 2]>, base: Vec<[f32; 2]>, max: usize) -> (Vec<[f32; 2]>, Option<Vec<usize>>) {
     let n = top.len().min(base.len());
     if n == 0 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     if n <= max {
         let mut poly = top;
         poly.truncate(n);
         poly.extend(base.into_iter().take(n).rev());
-        return poly;
+        return (poly, None);
     }
     let mut cols: Vec<[usize; 6]> = Vec::new();
     let mut keep = Vec::with_capacity(max * 2);
@@ -131,7 +138,7 @@ pub(super) fn decimate_area(top: Vec<[f32; 2]>, base: Vec<[f32; 2]>, max: usize)
     for &ix in keep.iter().rev() {
         poly.push(base[ix]);
     }
-    poly
+    (poly, Some(keep))
 }
 
 /// Draws a polyline split at gaps (`None`), decimated when long. With `smooth` (the plot box),
@@ -141,15 +148,32 @@ pub(super) fn decimate_area(top: Vec<[f32; 2]>, base: Vec<[f32; 2]>, max: usize)
 /// short runs between gaps escape decimation, and 100 sub-segments each would turn a
 /// 100,000-point series of three-point runs into millions of points. Past the budget the
 /// remaining runs are drawn through their data points only.
-pub(super) fn draw_runs(ctx: &mut Ctx, pts: &[Option<[f32; 2]>], color: Rgba, width: f32, smooth: Option<Bx>) {
+pub(super) fn draw_runs(ctx: &mut Ctx, pts: &[Option<[f32; 2]>], color: Rgba, width: f32, smooth: Option<Bx>, mark: Option<(usize, &[Option<f64>])>) {
     let mut budget = MAX_LINE_PTS * 2;
     let mut run: Vec<[f32; 2]> = Vec::new();
-    for p in pts.iter().chain(std::iter::once(&None)) {
+    for (end, p) in pts.iter().chain(std::iter::once(&None)).enumerate() {
         match p {
             Some(p) => run.push(*p),
             None => {
                 if run.len() >= 2 {
-                    let r = decimate(std::mem::take(&mut run), MAX_LINE_PTS);
+                    let run = std::mem::take(&mut run);
+                    let r = if let Some((series, values)) = mark.filter(|_| ctx.wants_marks()) {
+                        // A contiguous run's offset gives the source index even when earlier runs had gaps.
+                        let start = end - run.len();
+                        let indexed = run.into_iter().enumerate().collect();
+                        decimate_by(indexed, MAX_LINE_PTS, |&(_, p)| p)
+                            .into_iter()
+                            .map(|(i, center)| {
+                                let point = start + i;
+                                if values.get(point).is_some_and(Option::is_some) {
+                                    ctx.mark(series, point, MarkGeometry::Point { center, radius: 3.5 });
+                                }
+                                center
+                            })
+                            .collect()
+                    } else {
+                        decimate(run, MAX_LINE_PTS)
+                    };
                     let r = match smooth {
                         Some(plot) => {
                             let r = smooth_run(r, plot, budget);
@@ -209,14 +233,17 @@ fn catmull(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], t: f32) -> [f
     o
 }
 
-pub(super) fn draw_markers(ctx: &mut Ctx, pts: impl Iterator<Item = [f32; 2]>, r: f32, color: Rgba) {
+pub(super) fn draw_markers(ctx: &mut Ctx, series: usize, pts: impl Iterator<Item = (Option<usize>, [f32; 2])>, r: f32, color: Rgba) {
     let mut seen = HashSet::new();
-    for p in pts {
+    for (point, p) in pts {
         if seen.len() >= MAX_MARKERS {
             break;
         }
         if seen.insert(((p[0] * 0.5) as i32, (p[1] * 0.5) as i32)) {
             ctx.out.push(Prim::Circle { cx: p[0], cy: p[1], r, fill: Some(color), stroke: Some((WHITE, 0.75)) });
+            if let Some(point) = point {
+                ctx.mark(series, point, MarkGeometry::Point { center: p, radius: r });
+            }
         }
     }
 }
@@ -254,8 +281,8 @@ mod smooth_tests {
         let pts: Vec<Option<[f32; 2]>> =
             (0..100_000).map(|i| if i % 4 == 3 { None } else { Some([i as f32, if i % 2 == 0 { 20.0 } else { 80.0 }]) }).collect();
         let m = crate::ApproxMeasure;
-        let mut ctx = Ctx { out: Vec::new(), m: &m };
-        draw_runs(&mut ctx, &pts, WHITE, 1.0, Some(plot));
+        let mut ctx = Ctx { out: Vec::new(), m: &m, marks: None, translate: None };
+        draw_runs(&mut ctx, &pts, WHITE, 1.0, Some(plot), None);
         let total: usize = ctx.out.iter().map(|p| if let Prim::Line { pts, .. } = p { pts.len() } else { 0 }).sum();
         // 75,000 data points, plus at most the budget added by interpolation.
         assert!(total <= 75_000 + MAX_LINE_PTS * 2, "{total}");
@@ -265,10 +292,31 @@ mod smooth_tests {
     }
 
     #[test]
+    fn line_marks_keep_source_indices_after_gaps_and_decimation() {
+        let n = MAX_LINE_PTS * 2;
+        let mut pts = vec![None];
+        pts.extend((0..n).map(|i| Some([i as f32 / 100.0, if i == n / 2 { 50.0 } else { 20.0 }])));
+        let values: Vec<_> = pts.iter().map(|p| p.map(|p| f64::from(p[1]))).collect();
+        let mut marks = Vec::new();
+        let mut ctx = Ctx { out: Vec::new(), m: &crate::ApproxMeasure, marks: Some(&mut marks), translate: None };
+        draw_runs(&mut ctx, &pts, WHITE, 1.0, None, Some((0, &values)));
+        let Ctx { out, .. } = ctx;
+        let Some(Prim::Line { pts: rendered, .. }) = out.first() else { panic!("missing line") };
+        assert!(marks.len() < n);
+        assert_eq!(marks.len(), rendered.len());
+        assert!(marks.iter().any(|mark| mark.point == n / 2 + 1));
+        for (mark, p) in marks.iter().zip(rendered) {
+            let MarkGeometry::Point { center, .. } = mark.geometry else { panic!("expected a point mark") };
+            assert_eq!(center, *p);
+            assert_eq!(Some(center), pts[mark.point]);
+        }
+    }
+
+    #[test]
     fn decimate_area_preserves_paired_vertical_strips() {
         let top: Vec<[f32; 2]> = (0..1000).map(|i| [i as f32 * 0.25, ((i * 37) % 100) as f32]).collect();
         let base: Vec<[f32; 2]> = (0..1000).map(|i| [i as f32 * 0.25, 100.0]).collect();
-        let poly = decimate_area(top, base, 64);
+        let (poly, _) = decimate_area(top, base, 64);
         assert_eq!(poly.len() % 2, 0);
         let half = poly.len() / 2;
         for i in 0..half {
@@ -300,7 +348,7 @@ mod smooth_tests {
         base[1234 * 6 + 3][1] = 101.0;
         base[2501 * 6 + 4][1] = 199.0;
 
-        let poly = decimate_area(top, base, max);
+        let (poly, _) = decimate_area(top, base, max);
         assert_eq!(poly.len() % 2, 0);
         let half = poly.len() / 2;
         assert!(half <= max * 4, "retained {half} paired vertices, limit is {}", max * 4);

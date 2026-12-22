@@ -2,8 +2,8 @@ use super::frame::{Bx, CatAxis, Labels, ValAxis, frame, on, value_range};
 use super::lines::{decimate_area, draw_markers, draw_runs};
 use super::trend::{draw_trend_labels, draw_trendlines, max_backward, max_forward, max_forward_slots, supports_trendline};
 use super::{
-    Chart, ChartData, ChartKind, Ctx, Fmt, HAlign, LABEL_SIZE, MAX_LABELS, MAX_LINE_PTS, MAX_MARKERS, MAX_POINTS, MIN_BAR_PX, Prim, Rgba, Scale,
-    SeriesData, TEXT, VAlign, WHITE, clean, nice_scale,
+    Chart, ChartData, ChartKind, Ctx, Fmt, HAlign, LABEL_SIZE, MAX_LABELS, MAX_LINE_PTS, MAX_MARKERS, MAX_POINTS, MIN_BAR_PX, MarkGeometry, Prim,
+    Rgba, Scale, SeriesData, TEXT, VAlign, WHITE, clean, nice_scale,
 };
 
 // ---------------------------------------------------------------- cartesian (column/bar/line/area/combo)
@@ -74,14 +74,14 @@ struct BarRun {
     a1: f32,
     lo: f32,
     hi: f32,
-    /// More than one bar was merged.
-    merged: bool,
+    /// The represented data point, absent once more than one bar is merged.
+    point: Option<usize>,
 }
 
 impl BarRun {
     /// Starts a single-bar run at `pos` spanning `lo..hi`.
-    fn new(pos: f32, lo: f32, hi: f32) -> Self {
-        BarRun { bucket: pos.floor(), a0: pos, a1: pos, lo, hi, merged: false }
+    fn new(pos: f32, lo: f32, hi: f32, point: usize) -> Self {
+        BarRun { bucket: pos.floor(), a0: pos, a1: pos, lo, hi, point: Some(point) }
     }
     /// Whether `lo..hi` touches the run's value span; a disjoint bar would be joined by a filled gap.
     fn touches(&self, lo: f32, hi: f32) -> bool {
@@ -89,7 +89,7 @@ impl BarRun {
     }
     /// Extends the merged run to cover `pos` and `lo..hi`.
     fn add(&mut self, pos: f32, lo: f32, hi: f32) {
-        self.merged = true;
+        self.point = None;
         self.a0 = self.a0.min(pos);
         self.a1 = self.a1.max(pos);
         self.lo = self.lo.min(lo);
@@ -97,16 +97,12 @@ impl BarRun {
     }
     /// `band` is the part of the pixel column reserved for this series (`start`, `len`): in a
     /// clustered chart a merged run stays inside it, so the other series keep a visible strip.
-    fn draw(&self, ctx: &mut Ctx, bw: f32, horizontal: bool, color: Rgba, band: Option<(f32, f32)>) {
-        let (a0, along) = match band {
-            Some((start, len)) if self.merged => (self.bucket + start, len),
-            _ => (self.a0, self.a1 - self.a0 + bw),
+    fn draw(&self, ctx: &mut Ctx, sink: &BarSink) {
+        let (a0, along) = match sink.band() {
+            Some((start, len)) if self.point.is_none() => (self.bucket + start, len),
+            _ => (self.a0, self.a1 - self.a0 + sink.bw),
         };
-        if horizontal {
-            ctx.rect(self.lo, a0, self.hi - self.lo, along, color, None);
-        } else {
-            ctx.rect(a0, self.lo, along, self.hi - self.lo, color, None);
-        }
+        sink.draw(ctx, (a0, along), (self.lo, self.hi - self.lo), self.point, None);
     }
 }
 
@@ -125,12 +121,13 @@ struct BarSink {
     stroke: Option<(Rgba, f32)>,
     nslots: f32,
     k: f32,
+    series: usize,
 }
 
 impl BarSink {
     /// Creates a bar emitter for series slot `k` of `nslots`.
-    fn new(bw: f32, horizontal: bool, color: Rgba, stroke: Option<(Rgba, f32)>, nslots: f32, k: f32) -> Self {
-        BarSink { run: None, bw, horizontal, color, stroke, nslots, k }
+    fn new(bw: f32, horizontal: bool, color: Rgba, stroke: Option<(Rgba, f32)>, nslots: f32, k: f32, series: usize) -> Self {
+        BarSink { run: None, bw, horizontal, color, stroke, nslots, k, series }
     }
     /// Start of this series' slot along the category axis, for the category centered at `c`.
     fn pos(&self, c: f32) -> f32 {
@@ -146,30 +143,37 @@ impl BarSink {
     }
     /// Draws the bar at category center `c` spanning `lo..lo + len` on the value axis, or, when
     /// `merge` is set, adds it to the current run.
-    fn bar(&mut self, ctx: &mut Ctx, merge: bool, c: f32, lo: f32, len: f32) {
+    fn bar(&mut self, ctx: &mut Ctx, merge: bool, c: f32, lo: f32, len: f32, point: usize) {
         let pos = self.pos(c);
-        let band = self.band();
         if !merge {
-            let (x, y, w, h) = if self.horizontal { (lo, pos, len, self.bw) } else { (pos, lo, self.bw, len) };
-            // Omit the outline when a bar is no wider/taller than the stroke, so the inner fill never disappears.
-            let stroke = self.stroke.filter(|(_, sw)| w > *sw && h > *sw);
-            ctx.rect(x, y, w, h, self.color, stroke);
+            self.draw(ctx, (pos, self.bw), (lo, len), Some(point), self.stroke);
             return;
         }
         match &mut self.run {
             Some(m) if m.bucket == pos.floor() && m.touches(lo, lo + len) => m.add(pos, lo, lo + len),
             run => {
-                if let Some(m) = run.replace(BarRun::new(pos, lo, lo + len)) {
-                    m.draw(ctx, self.bw, self.horizontal, self.color, band);
+                if let Some(m) = run.replace(BarRun::new(pos, lo, lo + len, point)) {
+                    m.draw(ctx, self);
                 }
             }
         }
     }
+    fn draw(&self, ctx: &mut Ctx, (pos, width): (f32, f32), (lo, len): (f32, f32), point: Option<usize>, stroke: Option<(Rgba, f32)>) {
+        let (x, y, w, h) = if self.horizontal { (lo, pos, len, width) } else { (pos, lo, width, len) };
+        // Omit the outline when a bar is no wider/taller than the stroke, so the inner fill never disappears.
+        let stroke = stroke.filter(|(_, sw)| w > *sw && h > *sw);
+        ctx.rect(x, y, w, h, self.color, stroke);
+        if let Some(point) = point
+            && w > 0.0
+            && h > 0.0
+        {
+            ctx.mark(self.series, point, MarkGeometry::Rect([x, y, w, h]));
+        }
+    }
     /// Flushes any pending hairline bar run at the end of the series.
     fn finish(self, ctx: &mut Ctx) {
-        let band = self.band();
-        if let Some(m) = self.run {
-            m.draw(ctx, self.bw, self.horizontal, self.color, band);
+        if let Some(m) = &self.run {
+            m.draw(ctx, &self);
         }
     }
 }
@@ -306,6 +310,45 @@ fn column_slots(fams: &[Fam], sec: &[bool]) -> (Vec<usize>, f32) {
     (slot_of, slot_keys.len().max(1) as f32)
 }
 
+/// Assign the painted area to retained source points, split at the midpoint of neighboring
+/// vertices (or at their top/baseline crossing, so the hit regions do not self-intersect).
+fn area_marks(ctx: &mut Ctx, series: usize, values: &[Option<f64>], poly: &[[f32; 2]], keep: Option<&[usize]>, single: bool) {
+    if !ctx.wants_marks() {
+        return;
+    }
+    let n = poly.len() / 2;
+    let pair = |i| [poly[i], poly[poly.len() - 1 - i]];
+    let split = |a: [[f32; 2]; 2], b: [[f32; 2]; 2]| {
+        let (da, db) = (a[0][1] - a[1][1], b[0][1] - b[1][1]);
+        let crosses = (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0);
+        let t = if crosses { da / (da - db) } else { 0.5 };
+        let mix = |p: [f32; 2], q: [f32; 2]| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+        let top = mix(a[0], b[0]);
+        [top, if crosses { top } else { mix(a[1], b[1]) }]
+    };
+    if single {
+        if values.first().is_some_and(Option::is_some) && pair(0)[0][1] != pair(0)[1][1] {
+            ctx.mark(series, 0, MarkGeometry::Polygon(poly.to_vec()));
+        }
+        return;
+    }
+    for i in 0..n {
+        if !ctx.wants_marks() {
+            break;
+        }
+        let point = keep.map_or(i, |k| k[i]);
+        if !values.get(point).is_some_and(Option::is_some) {
+            continue;
+        }
+        let mid = pair(i);
+        let left = if i > 0 { split(pair(i - 1), mid) } else { mid };
+        let right = if i + 1 < n { split(mid, pair(i + 1)) } else { mid };
+        if left[0][0] < right[0][0] && [left, mid, right].iter().any(|p| p[0][1] != p[1][1]) {
+            ctx.mark(series, point, MarkGeometry::Polygon(vec![left[0], mid[0], right[0], right[1], mid[1], left[1]]));
+        }
+    }
+}
+
 /// Renders Cartesian column, bar, line, area, and combination charts.
 ///
 /// Resolves series families and their axes, calculates stacking and
@@ -396,15 +439,17 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                             area_labels.push((c, vpos(t, &sc) - 5.0, fmt.format(v, None)));
                         }
                     }
-                    if top.len() == 1 {
+                    let single = top.len() == 1;
+                    if single {
                         // A single point: give it some width.
                         if let (Some(t), Some(b)) = (top.first().copied(), base.first().copied()) {
                             top = vec![[t[0] - cw * 0.3, t[1]], [t[0] + cw * 0.3, t[1]]];
                             base = vec![[b[0] - cw * 0.3, b[1]], [b[0] + cw * 0.3, b[1]]];
                         }
                     }
-                    let poly = decimate_area(top, base, MAX_LINE_PTS * 2);
+                    let (poly, keep) = decimate_area(top, base, MAX_LINE_PTS * 2);
                     if poly.len() >= 3 {
+                        area_marks(ctx, i, &s.values, &poly, keep.as_deref(), single);
                         ctx.out.push(Prim::Polygon { pts: poly, fill: s.color, stroke: None });
                     }
                 }
@@ -413,14 +458,14 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                     // Hairline bars are merged per pixel column (their envelope is what shows).
                     let cull = merge_hairlines(bw, labels_on);
                     let stroke = (chart.style == 9).then_some((WHITE, 1.0));
-                    let mut sink = BarSink::new(bw, horizontal, s.color, stroke, nslots, k);
+                    let mut sink = BarSink::new(bw, horizontal, s.color, stroke, nslots, k, i);
                     for (j, sp) in row.iter().enumerate() {
                         let Some((b, t)) = sp else { continue };
                         let (pb, pt) = (vpos(*b, &sc), vpos(*t, &sc));
                         let c = center(j);
                         let lo = pb.min(pt);
                         let len = (pb - pt).abs();
-                        sink.bar(ctx, cull, c, lo, len);
+                        sink.bar(ctx, cull, c, lo, len, j);
                         if labels_on && let Some(v) = s.values.get(j).copied().flatten() {
                             let t = fmt.format(v, None);
                             let stacked = fam != Fam::Col;
@@ -450,10 +495,15 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                 }
                 _ => {
                     let pts: Vec<Option<[f32; 2]>> = row.iter().enumerate().map(|(j, sp)| sp.map(|(_, t)| [center(j), vpos(t, &sc)])).collect();
-                    draw_runs(ctx, &pts, s.color, line_style_width(chart.style), s.smooth.then_some(plot));
                     let k = kinds.get(i).copied().unwrap_or(ChartKind::Line);
-                    if has_markers(k) && cw >= 3.0 {
-                        draw_markers(ctx, pts.iter().flatten().copied(), 3.5, s.color);
+                    let markers = has_markers(k) && cw >= 3.0;
+                    draw_runs(ctx, &pts, s.color, line_style_width(chart.style), s.smooth.then_some(plot), (!markers).then_some((i, &s.values)));
+                    if markers {
+                        let indexed = pts.iter().enumerate().filter_map(|(j, p)| {
+                            let point = s.values.get(j).is_some_and(Option::is_some).then_some(j);
+                            p.map(|p| (point, p))
+                        });
+                        draw_markers(ctx, i, indexed, 3.5, s.color);
                     }
                     if labels_on {
                         for (j, p) in pts.iter().enumerate() {
@@ -531,37 +581,39 @@ pub(super) fn scatter(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) 
     let map = |(x, y): (f64, f64)| [plot.x + xs.frac(x) * plot.w, plot.bottom() - ys.frac(y) * plot.h];
     let bubble = chart.kind == ChartKind::Bubble;
     let rmax = plot.w.min(plot.h) * 0.12;
-    for (s, pts) in data.series.iter().zip(&all) {
+    for (i, (s, pts)) in data.series.iter().zip(&all).enumerate() {
         let px: Vec<Option<[f32; 2]>> = pts.iter().map(|p| p.map(map)).collect();
         if bubble {
             let sizes = s.sizes.as_deref().unwrap_or(&[]);
             let smax = sizes.iter().flatten().fold(0.0f64, |a, b| a.max(*b));
-            let mut bubbles: Vec<([f32; 2], f64)> = px
+            let mut bubbles: Vec<(usize, [f32; 2], f64)> = px
                 .iter()
                 .enumerate()
                 .filter_map(|(j, p)| {
                     let sz = if sizes.is_empty() { Some(1.0) } else { sizes.get(j).copied().flatten() };
                     match (p, sz) {
-                        (Some(p), Some(sz)) if sz > 0.0 => Some((*p, sz)),
+                        (Some(p), Some(sz)) if sz > 0.0 => Some((j, *p, sz)),
                         _ => None,
                     }
                 })
                 .take(MAX_MARKERS)
                 .collect();
-            bubbles.sort_by(|a, b| b.1.total_cmp(&a.1));
+            bubbles.sort_by(|a, b| b.2.total_cmp(&a.2));
             let smax = if sizes.is_empty() { 1.0 } else { smax };
             let fill = [s.color[0], s.color[1], s.color[2], 0xC0];
-            for (p, sz) in bubbles {
+            for (j, p, sz) in bubbles {
                 let r = ((sz / smax).sqrt() as f32 * rmax).max(1.0);
                 ctx.out.push(Prim::Circle { cx: p[0], cy: p[1], r, fill: Some(fill), stroke: Some((WHITE, 0.75)) });
+                ctx.mark(i, j, MarkGeometry::Point { center: p, radius: r });
             }
         } else {
             let lines = s.kind == ChartKind::ScatterLines;
+            let markers = !lines || px.len() <= 500;
             if lines {
-                draw_runs(ctx, &px, s.color, 2.0, s.smooth.then_some(plot));
+                draw_runs(ctx, &px, s.color, 2.0, s.smooth.then_some(plot), (!markers).then_some((i, &s.values)));
             }
-            if !lines || px.len() <= 500 {
-                draw_markers(ctx, px.iter().flatten().copied(), 3.5, s.color);
+            if markers {
+                draw_markers(ctx, i, px.iter().enumerate().filter_map(|(j, p)| p.map(|p| (Some(j), p))), 3.5, s.color);
             }
         }
         if chart.data_labels && pts.len() <= MAX_LABELS {
@@ -597,5 +649,19 @@ mod tests {
         let fams = [Fam::Col; 3];
         let spans = series_spans(&data, &fams, &[false; 3], 20_000);
         assert_eq!(spans.iter().map(Vec::len).collect::<Vec<_>>(), [0, 20_000, 0]);
+    }
+
+    #[test]
+    fn area_marks_follow_the_painted_band_around_source_points() {
+        let mut marks = Vec::new();
+        let mut ctx = Ctx { out: Vec::new(), m: &crate::ApproxMeasure, marks: Some(&mut marks), translate: None };
+        let top = vec![[0.0, 4.0], [2.0, 2.0], [4.0, 4.0]];
+        let base = vec![[0.0, 8.0], [2.0, 8.0], [4.0, 8.0]];
+        let (poly, keep) = decimate_area(top, base, MAX_LINE_PTS);
+        area_marks(&mut ctx, 0, &[Some(1.0), None, Some(2.0)], &poly, keep.as_deref(), false);
+        assert_eq!(marks.iter().map(|mark| mark.point).collect::<Vec<_>>(), [0, 2]);
+        assert!(marks[0].geometry.contains([0.5, 6.0], 0.0));
+        assert!(!marks[0].geometry.contains([0.5, 2.0], 0.0));
+        assert!(!marks.iter().any(|mark| mark.geometry.contains([2.0, 6.0], 0.0)));
     }
 }

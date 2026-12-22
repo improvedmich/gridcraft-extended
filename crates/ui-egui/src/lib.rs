@@ -22,6 +22,7 @@ mod border_preview;
 mod capture;
 mod cell_pictures;
 pub mod channel;
+mod chart_points;
 mod chartcache;
 pub mod chartview;
 pub mod code_editor;
