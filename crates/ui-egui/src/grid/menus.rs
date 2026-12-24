@@ -3,6 +3,70 @@ use super::geo::Geo;
 use super::tables::filter_table_range;
 use super::{Arc, Drag, FillTag, RangeRef, Rect, Sense, Sheet, SheetApp, Stroke, Tokens, col_to_letters, json, pos2, vec2};
 
+use gridcraft_engine::{cmd::data::FilterChoice, model::Workbook};
+
+#[derive(Default)]
+pub(crate) struct FilterList {
+    matches: Vec<usize>,
+    checked: usize,
+    total_checked: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: Option<std::sync::mpsc::Receiver<ColumnChoices>>,
+}
+
+type ColumnChoices = Vec<FilterChoice>;
+
+fn column_choices(wb: &Workbook, si: usize, col: u32) -> ColumnChoices {
+    gridcraft_engine::cmd::data::filter_choices(wb, si, col)
+}
+
+impl FilterList {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load(&mut self, ui: &mut egui::Ui, wb: &Arc<Workbook>, si: usize, col: u32) -> Option<ColumnChoices> {
+        let af = wb.sheet(si).and_then(|s| s.autofilter.as_ref());
+        let tr = crate::i18n::current(ui.ctx());
+        if self.pending.is_none() && af.is_some_and(|af| af.range.height() > 10_000) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let snapshot = wb.clone();
+            let ctx = ui.ctx().clone();
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = tx.send(column_choices(&snapshot, si, col));
+                    ctx.request_repaint();
+                })
+                .is_ok()
+            {
+                self.pending = Some(rx);
+            }
+        }
+        let result = if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(data) => {
+                    self.pending = None;
+                    data
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.spinner();
+                    ui.label(tr.tr("Loading…"));
+                    return None;
+                }
+                Err(_) => {
+                    ui.label(tr.tr("Could not load filter values"));
+                    return None;
+                }
+            }
+        } else {
+            column_choices(wb, si, col)
+        };
+        Some(result)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn load(&mut self, _ui: &mut egui::Ui, wb: &Arc<Workbook>, si: usize, col: u32) -> Option<ColumnChoices> {
+        Some(column_choices(wb, si, col))
+    }
+}
+
 const FILTER_DEFAULT_SIZE: egui::Vec2 = vec2(230.0, 220.0);
 const FILTER_MIN_SIZE: egui::Vec2 = vec2(210.0, 54.0);
 // Room for sorting, search, select-all, footer buttons, grip and frame.
@@ -51,6 +115,8 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
     let response = area.show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(size.x);
+            let tr = crate::i18n::current(ui.ctx());
+            app.grid.filter_buttons.clear();
             let ascending = crate::widgets::menu_icon_button(ui, crate::icons::Icon::SortAsc, "Sort Ascending", size.x);
             if ascending.clicked() {
                 let _ = app.run("data.sortAscending", json!({"column": col_to_letters(col)}));
@@ -61,24 +127,25 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                 let _ = app.run("data.sortDescending", json!({"column": col_to_letters(col)}));
                 close = true;
             }
+
+            app.grid.filter_buttons.extend([ascending.id, descending.id]);
             ui.separator();
-            ui.label(egui::RichText::new("Filter").strong());
-            let mut checks = match app.grid.filter_checks.clone() {
-                Some(checks) => checks,
-                None => {
-                    let has_criterion = wb.sheet(si).and_then(|s| s.autofilter.as_ref()).is_some_and(|af| {
-                        col >= af.range.start.col && col <= af.range.end.col && af.criteria.iter().any(|(o, _)| *o == col - af.range.start.col)
-                    });
-                    app.grid.filter_narrow_search = !has_criterion;
-                    app.grid.filter_edited_search = None;
-                    gridcraft_engine::cmd::data::filter_choices(&wb, si, col)
-                }
-            };
+            let fresh = app.grid.filter_checks.is_none();
+            if fresh {
+                let list = &mut app.grid.filter_list;
+                let af = wb.sheet(si).and_then(|s| s.autofilter.as_ref());
+                app.grid.filter_narrow_search =
+                    !af.is_some_and(|af| af.criteria.iter().any(|(o, _)| Some(*o) == col.checked_sub(af.range.start.col)));
+                let Some(result) = list.load(ui, &wb, si, col) else { return };
+                app.grid.filter_checks = Some(result);
+            }
+            ui.label(egui::RichText::new(tr.tr("Filter")).strong());
+            let Some(mut checks) = app.grid.filter_checks.take() else { return };
             // A search narrows the visible list; on an unfiltered column without cross-search edits,
             // Apply also narrows to the search matches, while active or accumulated selections persist.
             let mut search = app.grid.filter_search.clone();
             let field = ui.add(egui::TextEdit::singleline(&mut search).hint_text("Search").desired_width(f32::INFINITY));
-            if !was_open {
+            if !was_open || fresh {
                 field.request_focus();
             }
             let needle = search.trim().to_lowercase();
@@ -91,11 +158,23 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
             }
             let matches = |v: &str| needle.is_empty() || v.to_lowercase().contains(&needle);
             let mut edited = false;
-            let all = checks.iter().filter(|c| matches(&c.label)).all(|c| c.checked);
+            let list = &mut app.grid.filter_list;
+            if fresh {
+                list.total_checked = checks.iter().filter(|c| c.checked).count();
+            }
+            if fresh || search != app.grid.filter_search {
+                list.matches = checks.iter().enumerate().filter_map(|(i, c)| matches(&c.label).then_some(i)).collect();
+                list.checked = list.matches.iter().filter(|&&i| checks[i].checked).count();
+            }
+            let all = list.checked == list.matches.len();
             let mut all_new = all;
             let label = if needle.is_empty() { "(Select All)" } else { "(Select All Search Results)" };
             if ui.checkbox(&mut all_new, label).changed() {
-                for c in checks.iter_mut().filter(|c| matches(&c.label)) {
+                list.total_checked -= list.checked;
+                list.checked = if all_new { list.matches.len() } else { 0 };
+                list.total_checked += list.checked;
+                for &i in &list.matches {
+                    let c = &mut checks[i];
                     if c.checked != all_new {
                         c.checked = all_new;
                         edited = true;
@@ -104,63 +183,71 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
             }
             // Full width: shrunk to the longest value, the scroll bar sat mid-menu and the wheel only
             // worked over the values themselves (#432).
-            egui::ScrollArea::vertical().max_height(size.y).auto_shrink([false, false]).show(ui, |ui| {
-                for c in checks.iter_mut().filter(|c| matches(&c.label)) {
-                    if ui.checkbox(&mut c.checked, c.label.as_str()).changed() {
-                        edited = true;
+            ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+                // The Area's available height is not the requested menu height. Give the
+                // scrollbar its own bounded viewport, including when reopening a resized menu.
+                ui.set_height(size.y);
+                let height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button));
+                egui::ScrollArea::vertical().max_height(size.y).auto_shrink([false, false]).show_rows(ui, height, list.matches.len(), |ui, rows| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    for row in rows {
+                        let c = &mut checks[list.matches[row]];
+                        if ui.checkbox(&mut c.checked, c.label.as_str()).changed() {
+                            if c.checked {
+                                list.checked += 1;
+                                list.total_checked += 1;
+                            } else {
+                                list.checked -= 1;
+                                list.total_checked -= 1;
+                            }
+                            edited = true;
+                        }
                     }
-                }
+                });
             });
             if edited && app.grid.filter_narrow_search {
                 if needle.is_empty() {
                     app.grid.filter_narrow_search = false;
                     app.grid.filter_edited_search = None;
-                } else if checks.iter().all(|c| c.checked) {
+                } else if list.total_checked == checks.len() {
                     app.grid.filter_edited_search = None;
                 } else {
                     app.grid.filter_edited_search = Some(needle.clone());
                 }
             }
-            app.grid.filter_checks = Some(checks.clone());
-            app.grid.filter_search.clone_from(&search);
+            app.grid.filter_search = search;
             let narrow = app.grid.filter_narrow_search && !needle.is_empty();
-            let visible_checks: Vec<gridcraft_engine::cmd::data::FilterChoice> = if narrow {
-                checks
-                    .iter()
-                    .cloned()
-                    .map(|mut c| {
-                        c.checked &= matches(&c.label);
-                        c
-                    })
-                    .collect()
-            } else {
-                checks.clone()
-            };
+            let any = if narrow || needle.is_empty() { list.checked > 0 } else { list.total_checked > 0 };
             ui.separator();
-            ui.horizontal(|ui| {
-                let clear = ui.button(crate::i18n::current(ui.ctx()).tr("Clear Filter"));
-                if clear.clicked() {
-                    let _ = app.run("data.filterBy", json!({"column": col_to_letters(col), "clear": true}));
-                    close = true;
-                }
-                // Nothing checked would hide every row, so Enter (unlike a click on Apply) does nothing then.
-                let any = visible_checks.iter().any(|c| c.checked);
-                let apply = ui.button("Apply");
-                app.grid.filter_buttons = vec![ascending.id, descending.id, clear.id, apply.id];
-                if apply.clicked() || (enter && any) {
-                    let mut merged = gridcraft_engine::cmd::data::filter_choices_selection(&wb, si, col, &visible_checks);
-                    if narrow {
-                        for c in &mut merged {
-                            c.checked &= matches(&c.label);
-                        }
+            let grip = ui
+                .horizontal(|ui| {
+                    let clear = ui.button(crate::i18n::current(ui.ctx()).tr("Clear Filter"));
+                    if clear.clicked() {
+                        app.run_or_alert("data.filterBy", json!({"column": col_to_letters(col), "clear": true}));
+                        close = true;
                     }
-                    let active_checks: Vec<_> = merged.iter().map(|c| (c, c.checked)).collect();
-                    let p = gridcraft_engine::cmd::data::filter_choices_params(&col_to_letters(col), &active_checks);
-                    let _ = app.run("data.filterBy", p);
-                    close = true;
-                }
-            });
-            let grip = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| filter_resize_grip(ui)).inner;
+                    // Nothing checked would hide every row, so Enter (unlike a click on Apply) does nothing then.
+                    let apply = ui.button(tr.tr("Apply"));
+                    app.grid.filter_buttons.extend([clear.id, apply.id]);
+                    if apply.clicked() || (enter && any) {
+                        let other_filters = wb
+                            .sheet(si)
+                            .and_then(|s| s.autofilter.as_ref())
+                            .is_some_and(|af| af.criteria.iter().any(|(o, _)| Some(*o) != col.checked_sub(af.range.start.col)));
+                        let merged = other_filters.then(|| gridcraft_engine::cmd::data::filter_choices_selection(&wb, si, col, &checks));
+                        let active_checks: Vec<_> =
+                            merged.as_ref().unwrap_or(&checks).iter().map(|c| (c, c.checked && (!narrow || matches(&c.label)))).collect();
+                        let p = gridcraft_engine::cmd::data::filter_choices_params(&col_to_letters(col), &active_checks);
+                        app.run_or_alert("data.filterBy", p);
+                        close = true;
+                    }
+                    // A standalone right-to-left layout takes up the remaining *vertical* space
+                    // in an Area and centers its contents there. Keep the grip in the footer row.
+                    ui.add_space((ui.available_width() - 24.0 - ui.spacing().item_spacing.x).max(0.0));
+                    filter_resize_grip(ui)
+                })
+                .inner;
+            app.grid.filter_checks = Some(checks);
             app.grid.filter_buttons.push(grip.id);
             let mut delta = grip.drag_delta();
             if grip.has_focus() {

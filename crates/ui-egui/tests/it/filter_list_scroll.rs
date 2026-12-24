@@ -67,6 +67,8 @@ fn dragging_the_filter_corner_resizes_the_list_without_discarding_checks() {
     let mut h = filter_menu_on_a_long_list();
     let grip = |h: &Harness| h.get_by_label("Resize filter menu").rect().center();
     let start = grip(&h);
+    let original_footer = h.get_by_label("Apply").rect();
+    let original_list_top = h.get_by_label("ITEM-001").rect().top();
     let first = h.get_by_label("ITEM-001").rect().center();
     h.input_mut().events.push(Event::PointerMoved(first));
     for pressed in [true, false] {
@@ -88,11 +90,22 @@ fn dragging_the_filter_corner_resizes_the_list_without_discarding_checks() {
     assert!(h.state().grid.filter_menu.is_some());
     let enlarged = grip(&h);
     let enlarged_size = h.state().grid.filter_menu_size.unwrap();
+    let enlarged_footer = h.get_by_label("Apply").rect();
+    let enlarged_list_top = h.get_by_label("ITEM-001").rect().top();
+    assert!(
+        enlarged_footer.top() - enlarged_list_top > original_footer.top() - original_list_top + 50.0,
+        "the value viewport must grow, not just the popup frame"
+    );
+    assert!((enlarged_footer.center().y - enlarged.y).abs() < 16.0, "the grip must stay in the footer row");
+    let frame = h.ctx.memory(|m| m.area_rect(egui::Id::unique("filter_menu"))).unwrap();
+    assert!(frame.bottom() - enlarged.y < 30.0, "no unused space beneath the footer: {frame:?}, grip {enlarged:?}");
     assert!(enlarged.x > start.x + 100.0 && enlarged.y > start.y + 50.0, "{start:?} -> {enlarged:?}");
     assert!(!h.state().grid.filter_checks.as_ref().unwrap().iter().find(|c| c.label == "ITEM-001").unwrap().checked);
     drag(&mut h, enlarged, enlarged - vec2(110.0, 70.0));
     let shrunk = grip(&h);
     let shrunk_size = h.state().grid.filter_menu_size.unwrap();
+    let shrunk_footer = h.get_by_label("Apply").rect();
+    assert!(shrunk_footer.top() - h.get_by_label("ITEM-001").rect().top() < enlarged_footer.top() - enlarged_list_top - 40.0);
     assert!(shrunk_size.x < enlarged_size.x - 70.0 && shrunk_size.y < enlarged_size.y - 40.0, "{enlarged_size:?} -> {shrunk_size:?}");
     assert!(shrunk.x < enlarged.x && shrunk.y < enlarged.y, "{enlarged:?} -> {shrunk:?}");
     assert!(h.query_by_label("Apply").is_some());

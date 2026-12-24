@@ -340,6 +340,7 @@ pub struct GridState {
     /// Pending popup edits travel with this window and are dropped when its menu or window closes.
     pub filter_checks: Option<Vec<gridcraft_engine::cmd::data::FilterChoice>>,
     pub filter_search: String,
+    pub(crate) filter_list: menus::FilterList,
     pub filter_buttons: Vec<egui::Id>,
     /// Preferred width and value-list height of the filter menu in UI points.
     pub filter_menu_size: Option<egui::Vec2>,
@@ -498,6 +499,7 @@ impl GridState {
     /// Drops pending filter popup edits when switching columns or closing the popup.
     pub(crate) fn clear_filter_menu_state(&mut self) {
         self.filter_checks = None;
+        self.filter_list = Default::default();
         self.filter_search.clear();
         self.filter_buttons.clear();
         self.filter_menu_origin = None;

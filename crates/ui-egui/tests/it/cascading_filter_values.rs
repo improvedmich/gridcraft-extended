@@ -393,3 +393,33 @@ fn clear_filter_button_uses_the_interface_language_and_works_from_the_keyboard()
         assert_eq!(hidden(&h), [false, false, true, false], "clearing Job keeps Company filtered");
     }
 }
+
+#[test]
+fn large_filter_search_reaches_beyond_the_viewport() {
+    use gridcraft_engine::core::{RangeRef, Value};
+    use gridcraft_engine::model::AutoFilter;
+    let mut session = Session::new();
+    session.new_workbook();
+    let wb = std::sync::Arc::make_mut(&mut session.active_mut().unwrap().wb);
+    let sh = wb.sheet_mut(0).unwrap();
+    let rows = 300_001;
+    sh.set_value(CellRef::new(0, 0), Value::text("Code"));
+    for row in 1..=rows {
+        sh.set_value(CellRef::new(row, 0), Value::text(format!("ITEM-{row:06}")));
+    }
+    sh.autofilter = Some(AutoFilter { range: RangeRef::new(CellRef::new(0, 0), CellRef::new(rows, 0)), criteria: vec![] });
+    let mut h = common::os_harness(session, egui::os::OperatingSystem::Windows);
+    click_filter(&mut h, "A1");
+    while h.state().grid.filter_checks.is_none() {
+        assert!(h.state().grid.filter_menu.is_some());
+        h.get_by_label("Loading…");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    let last = format!("ITEM-{rows:06}");
+    assert!(h.query_by_label(&last).is_none());
+    h.input_mut().events.push(Event::Text(last.clone()));
+    h.run_steps(3);
+    h.get_by_label(&last);
+}

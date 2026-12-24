@@ -491,6 +491,9 @@ struct PreparedFilter<'a> {
     criteria: &'a [(u32, FilterCriterion)],
     criterion_blanks: Vec<bool>,
     criterion_values: HashMap<usize, ValueKeys>,
+    // A large checklist normally consists entirely of display identities.
+    // Index these once instead of comparing every row with every selected item.
+    display_keys: HashMap<usize, std::collections::HashSet<String>>,
     col_stats: HashMap<usize, (Option<f64>, f64)>,
 }
 
@@ -538,7 +541,25 @@ impl<'a> PreparedFilter<'a> {
                 col_stats.insert(i, (thr, avg));
             }
         }
-        Self { range, criteria, criterion_blanks, criterion_values, col_stats }
+        let display_keys = criteria
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, crit))| {
+                let FilterCriterion::Values { identities, .. } = crit else { return None };
+                if identities.is_empty() || !identities.iter().all(|id| id.starts_with("d:")) {
+                    return None;
+                }
+                let keys = identities
+                    .iter()
+                    .filter_map(|id| {
+                        let (base, tail) = normalized_identity_base(id.strip_prefix("d:")?)?;
+                        tail.is_none().then_some(base)
+                    })
+                    .collect();
+                Some((i, keys))
+            })
+            .collect();
+        Self { range, criteria, criterion_blanks, criterion_values, display_keys, col_stats }
     }
 
     fn preformatted(&self, i: usize, row: u32) -> Option<&str> {
@@ -573,6 +594,9 @@ impl<'a> PreparedFilter<'a> {
             FilterCriterion::Values { values, blanks, identities } => {
                 let matches_non_blank = || {
                     let shown = shown();
+                    if let Some(keys) = self.display_keys.get(&i) {
+                        return keys.contains(&cell_base_token(&v, shown));
+                    }
                     if identities
                         .iter()
                         .filter_map(|id| id.strip_prefix("fmtws:"))
@@ -921,6 +945,7 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
         _ => None,
     };
     let prepared = PreparedFilter::new(wb, sh, af.range, &af.criteria);
+    let selected_identities = selected_identities.filter(|_| selected.is_some_and(|(i, _)| !prepared.display_keys.contains_key(&i)));
     type ChoiceBucket = ((u8, i64, String), FilterChoice, (String, &'static str));
     let mut seen: std::collections::BTreeMap<Option<String>, ChoiceBucket> = std::collections::BTreeMap::new();
     // Imported end rows cannot add choices beyond the grid either.
