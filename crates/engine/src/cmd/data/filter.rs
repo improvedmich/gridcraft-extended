@@ -3,7 +3,7 @@ use super::{
     AutoFilter, CellRef, EngineError, FilterCriterion, Json, Ordering, RangeRef, Result, Session, Sheet, Value, Workbook, bad, bool_param, col_param,
     data_target, edit, json,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 // ---------------------------------------------------------------- filter
 
@@ -175,6 +175,9 @@ pub(super) fn filter_by(s: &mut Session, p: &Json) -> Result<Json> {
     let off = col - af.range.start.col;
     let crit = if bool_param(p, "clear").unwrap_or(false) {
         None
+    } else if let Some(color) = p.get("fillColor").or_else(|| p.get("fontColor")) {
+        let color = crate::cmd::format::color_param(Some(color)).ok_or_else(|| bad("data.filterBy", "invalid color"))?;
+        Some(if p.get("fillColor").is_some() { FilterCriterion::FillColor(color) } else { FilterCriterion::FontColor(color) })
     } else if let Some(vals) = p.get("values").and_then(Json::as_array) {
         let mut values: Vec<String> = vals.iter().map(crate::cmd::edit::json_to_input).collect();
         let identities: Vec<String> = p
@@ -485,8 +488,20 @@ impl ValueKeys {
     }
 }
 
+type Rgb = [u8; 3];
+
+/// Distinct colours in the same eligible rows as the value checklist.
+/// None distinguishes no fill / automatic text from an explicit white / black.
+#[derive(Default)]
+pub struct FilterColors {
+    pub fills: BTreeSet<Option<Rgb>>,
+    pub fonts: BTreeSet<Option<Rgb>>,
+}
+
 /// Precomputed per-criterion statistics, blank flags, and value keys for evaluating rows.
 struct PreparedFilter<'a> {
+    sheet: usize,
+    cf: std::cell::RefCell<crate::cf::CfCache>,
     range: RangeRef,
     criteria: &'a [(u32, FilterCriterion)],
     criterion_blanks: Vec<bool>,
@@ -499,7 +514,7 @@ struct PreparedFilter<'a> {
 
 impl<'a> PreparedFilter<'a> {
     /// Precomputes blank flags, value keys, Top10 thresholds, and column averages before evaluating rows.
-    fn new(wb: &Workbook, sh: &Sheet, af_range: RangeRef, criteria: &'a [(u32, FilterCriterion)]) -> Self {
+    fn new(wb: &Workbook, sheet: usize, sh: &Sheet, af_range: RangeRef, criteria: &'a [(u32, FilterCriterion)]) -> Self {
         let range = RangeRef::new(af_range.start, CellRef::new(af_range.end.row.min(gridcraft_core::MAX_ROWS - 1), af_range.end.col));
         let criterion_blanks = criteria
             .iter()
@@ -559,7 +574,29 @@ impl<'a> PreparedFilter<'a> {
                 Some((i, keys))
             })
             .collect();
-        Self { range, criteria, criterion_blanks, criterion_values, display_keys, col_stats }
+        Self { sheet, cf: Default::default(), range, criteria, criterion_blanks, criterion_values, display_keys, col_stats }
+    }
+
+    /// Match the grid's conditional overrides, including colour scales. Decorative
+    /// table bands are not cell colours: their positions can change when rows hide.
+    fn colors(&self, wb: &Workbook, sh: &Sheet, c: CellRef) -> (Option<Rgb>, Option<Rgb>) {
+        use gridcraft_model::{Color, PatternType};
+        let base = wb.styles.get(sh.style_id(c));
+        let look = self.cf.borrow_mut().look(wb, self.sheet, c);
+        let style = look.as_ref().and_then(|l| l.style.as_ref());
+        let fill = style.filter(|s| s.fill.pattern != PatternType::None).unwrap_or(base).fill;
+        let bg = look.as_ref().and_then(|l| l.scale_fill).or_else(|| match fill.pattern {
+            PatternType::None => None,
+            _ => fill.fg.resolve(&wb.theme),
+        });
+        let font = style.filter(|s| s.font.color != Color::Auto).unwrap_or(base).font.color;
+        let code = style.filter(|s| s.num_fmt.as_str() != "General").unwrap_or(base).num_fmt.as_str();
+        let number_color = if code.contains('[') && !(sh.show_formulas && sh.cell(c).is_some_and(|cell| cell.formula.is_some())) {
+            crate::display::format(&sh.value(c), code, wb).color.and_then(|color| color.rgb())
+        } else {
+            None
+        };
+        (bg, number_color.or_else(|| font.resolve(&wb.theme)))
     }
 
     fn preformatted(&self, i: usize, row: u32) -> Option<&str> {
@@ -662,8 +699,8 @@ impl<'a> PreparedFilter<'a> {
                 }
                 _ => false,
             },
-            FilterCriterion::FillColor(col) => wb.styles.get(sh.style_id(c)).fill.fg == *col,
-            FilterCriterion::FontColor(col) => wb.styles.get(sh.style_id(c)).font.color == *col,
+            FilterCriterion::FillColor(col) => self.colors(wb, sh, c).0 == col.resolve(&wb.theme),
+            FilterCriterion::FontColor(col) => self.colors(wb, sh, c).1 == col.resolve(&wb.theme),
             // Icon criteria are retained from files but cannot be evaluated yet.
             FilterCriterion::Icon { .. } => !icon_uses_hidden || !sh.is_row_hidden(row),
         }
@@ -743,8 +780,8 @@ pub(crate) fn migrate_loaded_autofilters(wb: &mut Workbook) {
         }
         let unhide: Vec<u32> = if let Some(sh) = wb.sheet(si) {
             let after_specs = collect_sheet_filters(sh);
-            let old_prepared: Vec<_> = before_filters.iter().map(|(r, c)| PreparedFilter::new(wb, sh, *r, c)).collect();
-            let new_prepared: Vec<_> = after_specs.iter().map(|(r, c)| PreparedFilter::new(wb, sh, *r, c)).collect();
+            let old_prepared: Vec<_> = before_filters.iter().map(|(r, c)| PreparedFilter::new(wb, si, sh, *r, c)).collect();
+            let new_prepared: Vec<_> = after_specs.iter().map(|(r, c)| PreparedFilter::new(wb, si, sh, *r, c)).collect();
             sh.rows
                 .iter()
                 .filter(|(_, info)| info.hidden)
@@ -809,7 +846,7 @@ pub(crate) fn apply_filter(wb: &mut Workbook, sheet: usize) {
 /// Evaluates `criteria` over `af_range` on `sheet` and updates row visibility.
 fn apply_criteria_range(wb: &mut Workbook, sheet: usize, af_range: RangeRef, criteria: &[(u32, FilterCriterion)]) {
     let hide: Vec<(u32, bool)> = if let Some(sh) = wb.sheet(sheet) {
-        let prepared = PreparedFilter::new(wb, sh, af_range, criteria);
+        let prepared = PreparedFilter::new(wb, sheet, sh, af_range, criteria);
         (prepared.range.start.row.saturating_add(1)..=prepared.range.end.row).map(|row| (row, !prepared.row_passes(wb, sh, row, false))).collect()
     } else {
         return;
@@ -899,7 +936,14 @@ fn escape_reserved_blanks_label(trimmed: &str) -> String {
 /// Distinct checklist entries from rows matching the other columns' criteria.
 /// The current criterion only determines checkboxes, so its unchecked alternatives stay available.
 pub fn filter_choices(wb: &Workbook, sheet: usize, col: u32) -> Vec<FilterChoice> {
-    column_filter_choices(wb, sheet, col, true)
+    column_filter_choices(wb, sheet, col, true, None)
+}
+
+/// Build the menu in one pass, using the same criteria for values and colours.
+pub fn filter_menu_choices(wb: &Workbook, sheet: usize, col: u32) -> (Vec<FilterChoice>, FilterColors) {
+    let mut colors = FilterColors::default();
+    let choices = column_filter_choices(wb, sheet, col, true, Some(&mut colors));
+    (choices, colors)
 }
 
 /// Applies edited eligible checklist choices to the whole column's checkbox state, retaining choices hidden by other filters.
@@ -908,7 +952,7 @@ pub fn filter_choices_selection(wb: &Workbook, sheet: usize, col: u32, choices: 
     for c in choices {
         *edited.entry(c.identity.clone()).or_insert(false) |= c.checked;
     }
-    let mut selection = column_filter_choices(wb, sheet, col, false);
+    let mut selection = column_filter_choices(wb, sheet, col, false, None);
     for c in &mut selection {
         if let Some(&checked) = edited.get(&c.identity) {
             c.checked = checked;
@@ -923,7 +967,7 @@ pub fn filter_selection(wb: &Workbook, sheet: usize, col: u32, choices: &[(Strin
     for (value, on) in choices {
         *edited.entry(filter_case_key(value)).or_insert(false) |= *on;
     }
-    let mut selection: Vec<(String, bool)> = column_filter_choices(wb, sheet, col, false).into_iter().map(|c| (c.label, c.checked)).collect();
+    let mut selection: Vec<(String, bool)> = column_filter_choices(wb, sheet, col, false, None).into_iter().map(|c| (c.label, c.checked)).collect();
     for (value, on) in &mut selection {
         if let Some(checked) = edited.get(&filter_case_key(value)) {
             *on = *checked;
@@ -932,7 +976,7 @@ pub fn filter_selection(wb: &Workbook, sheet: usize, col: u32, choices: &[(Strin
     selection
 }
 
-fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: bool) -> Vec<FilterChoice> {
+fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: bool, mut colors: Option<&mut FilterColors>) -> Vec<FilterChoice> {
     let Some(sh) = wb.sheet(sheet) else { return vec![] };
     let Some(af) = &sh.autofilter else { return vec![] };
     if col < af.range.start.col || col > af.range.end.col {
@@ -944,7 +988,7 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
         Some((_, (_, FilterCriterion::Values { identities, .. }))) if !identities.is_empty() => Some(identities.as_slice()),
         _ => None,
     };
-    let prepared = PreparedFilter::new(wb, sh, af.range, &af.criteria);
+    let prepared = PreparedFilter::new(wb, sheet, sh, af.range, &af.criteria);
     let selected_identities = selected_identities.filter(|_| selected.is_some_and(|(i, _)| !prepared.display_keys.contains_key(&i)));
     type ChoiceBucket = ((u8, i64, String), FilterChoice, (String, &'static str));
     let mut seen: std::collections::BTreeMap<Option<String>, ChoiceBucket> = std::collections::BTreeMap::new();
@@ -956,6 +1000,11 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
             continue;
         }
         let c = CellRef::new(row, col);
+        if let Some(colors) = colors.as_deref_mut() {
+            let (fill, font) = prepared.colors(wb, sh, c);
+            colors.fills.insert(fill);
+            colors.fonts.insert(font);
+        }
         let v = sh.value(c);
         if filter_dropdown_blank(&v) {
             let on = selected.is_none_or(|(i, (crit_off, crit))| prepared.criterion_matches(wb, sh, row, i, *crit_off, crit, false, false, None));
@@ -1061,6 +1110,40 @@ mod unicode_filter_tests {
 
     fn is_hidden(s: &Session, row: u32) -> bool {
         s.doc().unwrap().wb.active().unwrap().rows.get(&row).is_some_and(|info| info.hidden)
+    }
+
+    #[test]
+    fn color_filters_distinguish_rows_with_identical_values() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range":"A1","values":[["Item"],["x"],["x"]]})).unwrap();
+        s.execute("home.fillColor", json!({"range":"A2","color":"#FF0000"})).unwrap();
+        s.execute("home.fontColor", json!({"range":"A3","color":"#0011FF"})).unwrap();
+        s.execute("data.filter", json!({"range":"A1:A3"})).unwrap();
+        s.execute("data.filterBy", json!({"column":"A","fillColor":"#FF0000"})).unwrap();
+        assert!(!is_hidden(&s, 1) && is_hidden(&s, 2));
+        s.execute("data.filterBy", json!({"column":"A","fontColor":"#0011FF"})).unwrap();
+        assert!(is_hidden(&s, 1) && !is_hidden(&s, 2));
+        s.execute("data.filterBy", json!({"column":"A","clear":true})).unwrap();
+        assert!(!is_hidden(&s, 1) && !is_hidden(&s, 2));
+    }
+
+    #[test]
+    fn color_menu_and_filter_use_conditional_colors_and_other_columns() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range":"A1","values":[["Amount","Group"],[1,"x"],[2,"y"],[3,"x"]]})).unwrap();
+        s.execute("home.fillColor", json!({"range":"A2:A4","color":"#00FF00"})).unwrap();
+        let rule = json!({"type":"colorScale", "colors":["#FFFFFF", "#FF0000"]});
+        s.execute("home.conditionalFormat", json!({"range":"A2:A4", "rule":rule})).unwrap();
+        s.execute("data.filter", json!({"range":"A1:B4"})).unwrap();
+        s.execute("data.filterBy", json!({"column":"B", "values":["x"]})).unwrap();
+        let (_, colors) = filter_menu_choices(&s.doc().unwrap().wb, 0, 0);
+        assert_eq!(colors.fills, BTreeSet::from([Some([255, 255, 255]), Some([255, 0, 0])]));
+        s.execute("data.filterBy", json!({"column":"A", "fillColor":"#FF0000"})).unwrap();
+        assert!(is_hidden(&s, 1) && is_hidden(&s, 2) && !is_hidden(&s, 3));
+        s.execute("data.filterBy", json!({"column":"A", "clear":true})).unwrap();
+        assert!(!is_hidden(&s, 1) && is_hidden(&s, 2) && !is_hidden(&s, 3));
     }
 
     /// Unicode-equivalent labels stay visible and checked in value-list filters.

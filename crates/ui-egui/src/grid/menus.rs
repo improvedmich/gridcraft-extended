@@ -10,14 +10,74 @@ pub(crate) struct FilterList {
     matches: Vec<usize>,
     checked: usize,
     total_checked: usize,
+    colors: Vec<ColorChoice>,
+    edited_values: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pending: Option<std::sync::mpsc::Receiver<ColumnChoices>>,
 }
 
-type ColumnChoices = Vec<FilterChoice>;
+type ColorChoice = (&'static str, Option<[u8; 3]>);
+type ColumnChoices = (Vec<FilterChoice>, Vec<ColorChoice>);
 
 fn column_choices(wb: &Workbook, si: usize, col: u32) -> ColumnChoices {
-    gridcraft_engine::cmd::data::filter_choices(wb, si, col)
+    let (checks, palette) = gridcraft_engine::cmd::data::filter_menu_choices(wb, si, col);
+    let mut colors = Vec::new();
+    for (key, set) in [("fillColor", palette.fills), ("fontColor", palette.fonts)] {
+        if set.iter().any(Option::is_some) {
+            colors.extend(set.into_iter().map(|color| (key, color)));
+        }
+    }
+    (checks, colors)
+}
+
+fn active_color(wb: &Workbook, si: usize, col: u32) -> Option<ColorChoice> {
+    use gridcraft_engine::model::FilterCriterion;
+    let af = wb.sheet(si)?.autofilter.as_ref()?;
+    let offset = col.checked_sub(af.range.start.col)?;
+    match &af.criteria.iter().find(|(c, _)| *c == offset)?.1 {
+        FilterCriterion::FillColor(c) => Some(("fillColor", c.resolve(&wb.theme))),
+        FilterCriterion::FontColor(c) => Some(("fontColor", c.resolve(&wb.theme))),
+        _ => None,
+    }
+}
+
+fn color_menu(
+    ui: &mut egui::Ui,
+    colors: &[ColorChoice],
+    active: Option<ColorChoice>,
+    height: f32,
+    buttons: &mut Vec<egui::Id>,
+) -> Option<ColorChoice> {
+    let tr = crate::i18n::current(ui.ctx());
+    let title = tr.tr("Filter by Color");
+    if colors.is_empty() {
+        ui.add_enabled(false, egui::Button::new(title)).on_disabled_hover_text(tr.tr("No fill or font colors in this column"));
+        return None;
+    }
+    let mut picked = None;
+    let menu = ui.menu_button(title, |ui| {
+        let row_height = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical().max_height(height).show_rows(ui, row_height, colors.len(), |ui, rows| {
+            for &choice @ (key, color) in &colors[rows] {
+                let (title, auto) = if key == "fillColor" { ("Fill Color", "No Fill") } else { ("Font Color", "Automatic") };
+                let name = color.map_or_else(|| tr.tr(auto).to_owned(), |[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"));
+                let swatch = egui::Atom::paint(egui::Vec2::splat(row_height - 4.), move |ui, args| {
+                    if let Some(rgb) = color {
+                        ui.painter().rect_filled(args.rect, 2., crate::theme::color32(rgb));
+                        ui.painter().rect_stroke(args.rect, 2., Stroke::new(1., Tokens::get(ui.ctx()).text_dim), egui::StrokeKind::Inside);
+                    }
+                });
+                let button = ui.add(egui::Button::new((swatch, format!("{} {name}", tr.tr(title)))).selected(active == Some(choice)));
+                buttons.push(button.id);
+                if button.clicked() {
+                    picked = Some(choice);
+                    ui.close();
+                }
+            }
+        });
+    });
+    buttons.push(menu.response.id);
+    picked
 }
 
 impl FilterList {
@@ -137,9 +197,16 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                 app.grid.filter_narrow_search =
                     !af.is_some_and(|af| af.criteria.iter().any(|(o, _)| Some(*o) == col.checked_sub(af.range.start.col)));
                 let Some(result) = list.load(ui, &wb, si, col) else { return };
-                app.grid.filter_checks = Some(result);
+                list.colors = result.1;
+                app.grid.filter_checks = Some(result.0);
             }
-            ui.label(egui::RichText::new(tr.tr("Filter")).strong());
+            let active = active_color(&wb, si, col);
+            if let Some((key, color)) = color_menu(ui, &app.grid.filter_list.colors, active, size.y, &mut app.grid.filter_buttons) {
+                let code = color.map_or_else(|| "auto".to_owned(), |[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"));
+                app.run_or_alert("data.filterBy", json!({"column": col_to_letters(col), (key): code}));
+                close = true;
+                return;
+            }
             let Some(mut checks) = app.grid.filter_checks.take() else { return };
             // A search narrows the visible list; on an unfiltered column without cross-search edits,
             // Apply also narrows to the search matches, while active or accumulated selections persist.
@@ -205,6 +272,7 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                     }
                 });
             });
+            list.edited_values |= edited;
             if edited && app.grid.filter_narrow_search {
                 if needle.is_empty() {
                     app.grid.filter_narrow_search = false;
@@ -219,6 +287,9 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
             let narrow = app.grid.filter_narrow_search && !needle.is_empty();
             let any = if narrow || needle.is_empty() { list.checked > 0 } else { list.total_checked > 0 };
             ui.separator();
+            // Identical values can have different colours. Reapplying the unchanged
+            // value checklist would silently discard the colour criterion.
+            let keep_color = active.is_some() && !list.edited_values;
             let grip = ui
                 .horizontal(|ui| {
                     let clear = ui.button(crate::i18n::current(ui.ctx()).tr("Clear Filter"));
@@ -230,15 +301,17 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                     let apply = ui.button(tr.tr("Apply"));
                     app.grid.filter_buttons.extend([clear.id, apply.id]);
                     if apply.clicked() || (enter && any) {
-                        let other_filters = wb
-                            .sheet(si)
-                            .and_then(|s| s.autofilter.as_ref())
-                            .is_some_and(|af| af.criteria.iter().any(|(o, _)| Some(*o) != col.checked_sub(af.range.start.col)));
-                        let merged = other_filters.then(|| gridcraft_engine::cmd::data::filter_choices_selection(&wb, si, col, &checks));
-                        let active_checks: Vec<_> =
-                            merged.as_ref().unwrap_or(&checks).iter().map(|c| (c, c.checked && (!narrow || matches(&c.label)))).collect();
-                        let p = gridcraft_engine::cmd::data::filter_choices_params(&col_to_letters(col), &active_checks);
-                        app.run_or_alert("data.filterBy", p);
+                        if !keep_color {
+                            let other_filters = wb
+                                .sheet(si)
+                                .and_then(|s| s.autofilter.as_ref())
+                                .is_some_and(|af| af.criteria.iter().any(|(o, _)| Some(*o) != col.checked_sub(af.range.start.col)));
+                            let merged = other_filters.then(|| gridcraft_engine::cmd::data::filter_choices_selection(&wb, si, col, &checks));
+                            let active_checks: Vec<_> =
+                                merged.as_ref().unwrap_or(&checks).iter().map(|c| (c, c.checked && (!narrow || matches(&c.label)))).collect();
+                            let p = gridcraft_engine::cmd::data::filter_choices_params(&col_to_letters(col), &active_checks);
+                            app.run_or_alert("data.filterBy", p);
+                        }
                         close = true;
                     }
                     // A standalone right-to-left layout takes up the remaining *vertical* space

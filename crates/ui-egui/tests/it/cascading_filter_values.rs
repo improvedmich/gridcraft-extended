@@ -395,6 +395,24 @@ fn clear_filter_button_uses_the_interface_language_and_works_from_the_keyboard()
 }
 
 #[test]
+fn filter_by_fill_color_from_the_grid() {
+    let mut session = Session::new();
+    session.new_workbook();
+    session.execute("range.setValues", json!({"range":"A1","values":[["Item"],["x"],["x"]]})).unwrap();
+    session.execute("home.fillColor", json!({"range":"A2","color":"#FF0000"})).unwrap();
+    session.execute("data.filter", json!({"range":"A1:A3"})).unwrap();
+    let mut h = common::os_harness(session, egui::os::OperatingSystem::Windows);
+    click_filter(&mut h, "A1");
+    h.get_by_label("Filter by Color").click();
+    h.run_steps(3);
+    h.get_by_label("Fill Color #FF0000").click();
+    h.run_steps(3);
+    let sh = h.state().session.active().unwrap().wb.active().unwrap();
+    assert!(sh.rows.get(&2).is_some_and(|row| row.hidden));
+    assert!(!sh.rows.get(&1).is_some_and(|row| row.hidden));
+}
+
+#[test]
 fn large_filter_search_reaches_beyond_the_viewport() {
     use gridcraft_engine::core::{RangeRef, Value};
     use gridcraft_engine::model::AutoFilter;
@@ -422,4 +440,34 @@ fn large_filter_search_reaches_beyond_the_viewport() {
     h.input_mut().events.push(Event::Text(last.clone()));
     h.run_steps(3);
     h.get_by_label(&last);
+}
+
+#[test]
+fn filter_menu_offers_single_color_and_preserves_a_font_filter_on_apply() {
+    let mut session = Session::new();
+    session.new_workbook();
+    session.execute("range.setValues", json!({"range":"A1","values":[["Item","Price"],["x",1],["x",2]]})).unwrap();
+    session.execute("home.fillColor", json!({"range":"A2:A3","color":"#ABCDEF"})).unwrap();
+    session.execute("home.fontColor", json!({"range":"A3","color":"#123456"})).unwrap();
+    session.execute("data.filter", json!({"range":"A1:B3"})).unwrap();
+    let mut h = common::os_harness(session, egui::os::OperatingSystem::Windows);
+    click_filter(&mut h, "B1");
+    h.get_by_label("Filter by Color");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    click_filter(&mut h, "A1");
+    h.get_by_label("Filter by Color").click();
+    h.run_steps(3);
+    h.get_by_label("Fill Color #ABCDEF");
+    h.get_by_label("Font Color #123456").click();
+    h.run_steps(3);
+    click_filter(&mut h, "A1");
+    h.get_by_label("Apply").click();
+    h.run_steps(3);
+    let sh = h.state().session.active().unwrap().wb.active().unwrap();
+    assert!(sh.is_row_hidden(1) && !sh.is_row_hidden(2));
+    click_filter(&mut h, "A1");
+    h.get_by_label("Clear Filter").click();
+    h.run_steps(3);
+    let sh = h.state().session.active().unwrap().wb.active().unwrap();
+    assert!(!sh.is_row_hidden(1) && !sh.is_row_hidden(2));
 }
