@@ -14,6 +14,7 @@ workspace = true
 test-support = []
 
 [dependencies]
+encoding_rs = "0.8"
 gridcraft-core = { workspace = true }
 gridcraft-formula = { workspace = true }
 gridcraft-math = { workspace = true }

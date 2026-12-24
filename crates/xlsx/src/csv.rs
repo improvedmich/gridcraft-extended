@@ -14,7 +14,30 @@ use crate::{CsvOptions, IoError, ReadReport};
 /// The largest CSV or tab-separated file written (bytes).
 pub const MAX_CSV_BYTES: usize = 512 << 20;
 
-pub use craft_csv::{decode_text, sniff_delimiter};
+pub use craft_csv::sniff_delimiter;
+
+/// Prefer Unicode. Whole words with consistent casing are stronger evidence
+/// for Cyrillic than isolated Western accents or mixed-case Windows-1256 runs.
+pub fn decode_text(bytes: &[u8]) -> String {
+    if !matches!(bytes, [0xff, 0xfe, ..] | [0xfe, 0xff, ..] | [0xef, 0xbb, 0xbf, ..]) && std::str::from_utf8(bytes).is_err() {
+        let mut letters = 0;
+        let mut likely = 0;
+        for word in bytes.get(..65536).unwrap_or(bytes).split(|b| b.is_ascii() && !b.is_ascii_alphabetic()) {
+            let high = word.iter().filter(|&&b| b >= 0xc0 || matches!(b, 0xa8 | 0xb8)).count();
+            letters += high;
+            if high >= 3 && high == word.len() {
+                let upper = word.iter().filter(|&&b| (0xc0..=0xdf).contains(&b) || b == 0xa8).count();
+                if upper == 0 || upper == high || (upper == 1 && word.first().is_some_and(|&b| b < 0xe0 && b != 0xb8)) {
+                    likely += high;
+                }
+            }
+        }
+        if likely > 0 && likely * 2 >= letters {
+            return encoding_rs::WINDOWS_1251.decode_without_bom_handling(bytes).0.into_owned();
+        }
+    }
+    craft_csv::decode_text(bytes)
+}
 
 /// Excel's `sep=` line: a first line `sep=` plus one character names the delimiter and isn't data.
 /// Returns the delimiter it names (`None`: the line names none, so nothing is split) and the bytes

@@ -1,8 +1,9 @@
 use gridcraft_core::{CellRef, DateSystem, MAX_COLS, Value};
 use gridcraft_model::{Sheet, Workbook};
 
+use crate::decode_text;
 use crate::{CsvOptions, Format, IoError, read_csv, read_csv_with_report, sniff, write_csv, write_csv_limited};
-use craft_csv::{decode_text, parse_records, sniff_delimiter};
+use craft_csv::{parse_records, sniff_delimiter};
 
 fn v(wb: &Workbook, r: u32, c: u32) -> Value {
     wb.sheet(0).unwrap().value(CellRef::new(r, c))
@@ -621,4 +622,13 @@ fn sep_line_without_a_free_stand_in_is_refused() {
     let text = format!("sep=\r\n{all}\r\n");
     let opts = CsvOptions { delimiter: 0, parse_values: false, ..Default::default() };
     assert!(matches!(read_csv(text.as_bytes(), &opts), Err(IoError::Format(_))));
+}
+
+#[test]
+fn windows_1251_csv_preserves_cyrillic_and_delimiters() {
+    let (bytes, _, _) = encoding_rs::WINDOWS_1251.encode("Город;Сумма\nОрёл;42");
+    let wb = read_csv(&bytes, &CsvOptions { delimiter: 0, ..Default::default() }).unwrap();
+    assert_eq!(v(&wb, 0, 0), Value::text("Город"));
+    assert_eq!(v(&wb, 1, 0), Value::text("Орёл"));
+    assert_eq!(v(&wb, 1, 1), Value::Number(42.0));
 }
