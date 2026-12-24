@@ -179,6 +179,86 @@ pub fn active_pivot(app: &SheetApp) -> Option<String> {
     sh.pivots.iter().find(|p| p.last_range.is_some_and(|r| r.contains(a)) || p.anchor == a).map(|p| p.name.clone())
 }
 
+/// Use the actual value slot, not the source name: the same measure can
+/// appear side by side as a raw total and a percentage.
+fn value_menu(app: &mut SheetApp, ui: &mut Ui, pivot: &str, field: &AreaField, settings: &Json, calculated: bool) {
+    let lang = i18n::current(ui.ctx());
+    let index = field.index;
+    let current = &settings["func"];
+    if ui.button(lang.tr("Add Another Value from This Field")).clicked() {
+        app.run_or_alert("pivot.addField", json!({"pivot": pivot, "area": "values", "field": field.source, "func": current, "position": index + 1}));
+    }
+    ui.separator();
+    let mut summary = |ui: &mut Ui, func: &str, label: &str| {
+        if ui.add(egui::Button::new(lang.tr(label)).selected(current == func)).clicked() {
+            app.run_or_alert("pivot.valueSettings", json!({"pivot": pivot, "index": index, "func": func}));
+            ui.close();
+        }
+    };
+    for (func, label) in [
+        ("sum", "Summarize by Sum"),
+        ("count", "Summarize by Count"),
+        ("distinctCount", "Summarize by Distinct Count"),
+        ("average", "Summarize by Average"),
+        ("max", "Summarize by Max"),
+        ("min", "Summarize by Min"),
+    ] {
+        if !calculated || func != "distinctCount" {
+            summary(ui, func, label);
+        }
+    }
+    ui.menu_button(lang.tr("More Summaries"), |ui| {
+        for (func, label) in [
+            ("countNumbers", "Count Numeric Values"),
+            ("product", "Summarize by Product"),
+            ("stdDev", "Standard Deviation (Sample)"),
+            ("stdDevP", "Standard Deviation (Population)"),
+            ("var", "Variance (Sample)"),
+            ("varP", "Variance (Population)"),
+        ] {
+            summary(ui, func, label);
+        }
+    });
+    ui.separator();
+    for (mode, label) in [
+        ("normal", "Show as No Calculation"),
+        ("percentOfGrandTotal", "Show as % of Grand Total"),
+        ("percentOfColumnTotal", "Show as % of Column Total"),
+        ("percentOfRowTotal", "Show as % of Row Total"),
+        ("runningTotal", "Show as Running Total"),
+        ("rank", "Show as Rank"),
+    ] {
+        if ui.add(egui::Button::new(lang.tr(label)).selected(settings["showAs"] == mode)).clicked() {
+            let mut params = json!({"pivot": pivot, "index": index, "showAs": mode});
+            // Imported fields may have an explicit integer or currency format that
+            // would round a share to zero. Switch to the mode's automatic format.
+            let percent = mode.starts_with("percentOf");
+            if percent != settings["showAs"].as_str().is_some_and(|s| s.starts_with("percentOf"))
+                && let Some(code) = settings["numberFormat"].as_str()
+                && gridcraft_engine::display::number_format(code).is_percent() != percent
+            {
+                params["numberFormat"] = Json::Null;
+            }
+            app.run_or_alert("pivot.valueSettings", params);
+            ui.close();
+        }
+    }
+    ui.menu_button(lang.tr("Number Format"), |ui| {
+        for (code, label) in [
+            (None, "Automatic"),
+            (Some("#,##0"), "Whole Numbers"),
+            (Some("#,##0.00"), "Two Decimal Places"),
+            (Some("0%"), "Percentage (0%)"),
+            (Some("0.00%"), "Percentage (0.00%)"),
+        ] {
+            if ui.add(egui::Button::new(lang.tr(label)).selected(settings["numberFormat"].as_str() == code)).clicked() {
+                app.run_or_alert("pivot.valueSettings", json!({"pivot": pivot, "index": index, "numberFormat": code}));
+                ui.close();
+            }
+        }
+    });
+}
+
 /// Draw the field list and its drag targets, menus and report controls through pivot commands.
 pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let Some(name) = active_pivot(app) else {
@@ -288,32 +368,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                                         return;
                                     }
                                     if *key == "values" {
-                                        ui.separator();
-                                        for (func, l) in [
-                                            ("sum", "Summarize by Sum"),
-                                            ("count", "Summarize by Count"),
-                                            ("distinctCount", "Summarize by Distinct Count"),
-                                            ("average", "Summarize by Average"),
-                                            ("max", "Summarize by Max"),
-                                            ("min", "Summarize by Min"),
-                                        ] {
-                                            if calculated && func == "distinctCount" {
-                                                continue;
-                                            }
-                                            if ui.button(lang.tr(l)).clicked() {
-                                                app.run_or_alert("pivot.valueSettings", json!({"pivot": name, "field": f.name, "func": func}));
-                                            }
-                                        }
-                                        for (sa, l) in [
-                                            ("normal", "Show as No Calculation"),
-                                            ("percentOfGrandTotal", "Show as % of Grand Total"),
-                                            ("runningTotal", "Show as Running Total"),
-                                            ("rank", "Show as Rank"),
-                                        ] {
-                                            if ui.button(lang.tr(l)).clicked() {
-                                                app.run_or_alert("pivot.valueSettings", json!({"pivot": name, "field": f.name, "showAs": sa}));
-                                            }
-                                        }
+                                        value_menu(app, ui, &name, &f, &info["values"][f.index], calculated);
                                     } else {
                                         ui.separator();
                                         for (o, l) in [("asc", "Sort A to Z"), ("desc", "Sort Z to A")] {

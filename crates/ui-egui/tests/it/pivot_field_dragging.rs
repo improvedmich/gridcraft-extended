@@ -621,3 +621,47 @@ fn column_drop_after_virtual_values_is_a_noop() {
     let start = h.get_by_label("Product").rect().center();
     assert_drag_changes_nothing(&mut h, start, after_values);
 }
+
+#[test]
+fn value_menu_shows_row_and_column_shares_beside_the_original_amount() {
+    use gridcraft_engine::core::CellRef;
+    let mut h = harness();
+    h.state_mut().session.execute("pivot.addField", json!({"field":"Product","area":"columns"})).unwrap();
+    super::support::frames(&mut h, 3);
+    let click = |h: &mut Harness, label: &str| {
+        h.get_by_label(label).click();
+        super::support::frames(h, 3);
+        assert!(h.state().message.is_none());
+    };
+    click(&mut h, "Sum of Sales ▾");
+    click(&mut h, "Add Another Value from This Field");
+    let name = h.state().session.active().unwrap().wb.active().unwrap().pivots[0].values[1].name.clone();
+    let button = format!("{name} ▾");
+    for (label, denominator, other) in [("Show as % of Row Total", 80., "E6"), ("Show as % of Column Total", 90., "C7")] {
+        click(&mut h, &button);
+        click(&mut h, label);
+        let wb = &h.state().session.active().unwrap().wb;
+        let sh = wb.active().unwrap();
+        let number = |a| sh.value(CellRef::parse(a).unwrap()).as_f64().unwrap();
+        // North/Apples: 10+50, out of 80 for North or 90 for Apples.
+        assert_eq!(number("B6"), 60.);
+        assert!((number("C6") - number("B6") / denominator).abs() < 1e-12);
+        assert!((number("C6") + number(other) - 1.).abs() < 1e-12);
+        assert!(gridcraft_engine::display::cell_text(wb, sh, CellRef::parse("C6").unwrap()).contains('%'));
+    }
+    click(&mut h, &button);
+    click(&mut h, "Show as No Calculation");
+    let sh = h.state().session.active().unwrap().wb.active().unwrap();
+    assert_eq!(sh.value(CellRef::parse("B6").unwrap()), sh.value(CellRef::parse("C6").unwrap()));
+}
+
+#[test]
+fn more_summaries_calculates_the_product_of_source_records() {
+    let mut h = harness();
+    for label in ["Sum of Sales ▾", "More Summaries", "Summarize by Product"] {
+        h.get_by_label(label).click();
+        super::support::frames(&mut h, 3);
+    }
+    let sh = h.state().session.active().unwrap().wb.active().unwrap();
+    assert_eq!(sh.value(gridcraft_engine::core::CellRef::parse("B4").unwrap()).as_f64(), Some(10. * 20. * 50.));
+}
