@@ -763,6 +763,7 @@ fn paint_filter_buttons(q: &QuadrantPaint<'_>, range: RangeRef) {
             }
         }
     }
+    buttons.extend(sh.pivot_filter_buttons().map(|(c, _, f)| (c, f.selected.is_some())));
     for (c, active) in buttons {
         if !range.contains(c) {
             continue;

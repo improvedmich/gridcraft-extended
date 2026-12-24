@@ -533,10 +533,26 @@ impl Sheet {
 
     // ---- geometry
 
-    /// Whether this cell has a table or ordinary AutoFilter dropdown.
+    /// Report filters occupy the second cell of each leading filter row.
+    /// Filters on row or column fields do not produce report rows.
+    pub fn pivot_filter_buttons(&self) -> impl Iterator<Item = (CellRef, &PivotTable, &crate::PivotFilter)> {
+        self.pivots.iter().flat_map(|pt| {
+            pt.filters
+                .iter()
+                .filter(|f| !pt.rows.iter().chain(&pt.columns).any(|axis| axis.source_col.eq_ignore_ascii_case(&f.source_col)))
+                .enumerate()
+                .filter_map(move |(i, f)| {
+                    let c = CellRef::new(pt.last_range?.start.row.checked_add(i as u32)?, pt.anchor.col.checked_add(1)?);
+                    pt.last_range.filter(|range| range.contains(c)).map(|_| (c, pt, f))
+                })
+        })
+    }
+
+    /// Whether this cell has a filter dropdown.
     pub fn has_filter_button(&self, c: CellRef) -> bool {
         self.autofilter.as_ref().is_some_and(|af| af.range.start.row == c.row && af.range.contains(c))
             || self.tables.iter().any(|t| t.filter_button && t.header_row && t.range.start.row == c.row && t.range.contains(c))
+            || self.pivot_filter_buttons().any(|(at, _, _)| at == c)
     }
 
     /// Horizontal header space in unzoomed grid units (96 units per inch).

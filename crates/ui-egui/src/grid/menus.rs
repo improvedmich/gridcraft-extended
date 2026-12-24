@@ -3,7 +3,7 @@ use super::geo::Geo;
 use super::tables::filter_table_range;
 use super::{Arc, Drag, FillTag, RangeRef, Rect, Sense, Sheet, SheetApp, Stroke, Tokens, col_to_letters, json, pos2, vec2};
 
-use gridcraft_engine::{cmd::data::FilterChoice, model::Workbook};
+use gridcraft_engine::{cmd::data::FilterChoice, model::Workbook, pivot};
 
 #[derive(Default)]
 pub(crate) struct FilterList {
@@ -80,6 +80,30 @@ fn color_menu(
     picked
 }
 
+fn pivot_choices(
+    wb: &Workbook,
+    si: usize,
+    pt: &gridcraft_engine::model::PivotTable,
+    f: &gridcraft_engine::model::PivotFilter,
+) -> Result<Vec<FilterChoice>, String> {
+    let src = pivot::read_source(wb, &pt.source, si)?;
+    let col = src.col(&f.source_col).ok_or("Field not found")?;
+    let labels = pivot::distinct_labels(wb, &src, col, Default::default(), 100_001);
+    if labels.len() > 100_000 {
+        return Err("Too many filter items".into());
+    }
+    let selected = f.selected.as_ref().map(|items| items.iter().map(|s| s.to_ascii_lowercase()).collect::<std::collections::HashSet<_>>());
+    Ok(labels
+        .into_iter()
+        .map(|label| FilterChoice {
+            checked: selected.as_ref().is_none_or(|set| set.contains(&label.to_ascii_lowercase())),
+            label,
+            identity: None,
+            value: None,
+        })
+        .collect())
+}
+
 impl FilterList {
     #[cfg(not(target_arch = "wasm32"))]
     fn load(&mut self, ui: &mut egui::Ui, wb: &Arc<Workbook>, si: usize, col: u32) -> Option<ColumnChoices> {
@@ -140,9 +164,11 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
     let si = wb.active_sheet();
     let Some(sh) = wb.sheet(si) else { return };
     let _ = geo;
+    let report = sh.pivot_filter_buttons().find(|(c, _, _)| c.col == col && c.row == row);
     // Tables get an autofilter on demand.
     let table_range = filter_table_range(sh, col, row);
-    if sh.autofilter.is_none()
+    if report.is_none()
+        && sh.autofilter.is_none()
         && let Some(r) = table_range
     {
         let _ = app.session.run("data.filter", json!({"range": r.a1()}));
@@ -159,7 +185,7 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
             }
         }
     }
-    let wb = app.session.active().map(|d| d.wb.clone()).unwrap_or(wb);
+    let wb = app.session.active().map(|d| d.wb.clone()).unwrap_or_else(|| wb.clone());
     // Enter is the menu's OK, as in Excel: taken before the search box (which would only drop its
     // focus) and the value checkboxes (which would toggle) see it. A focused button keeps it as its click.
     let on_button = ui.ctx().memory(|m| m.focused()).is_some_and(|f| app.grid.filter_buttons.contains(&f));
@@ -177,35 +203,55 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
             ui.set_width(size.x);
             let tr = crate::i18n::current(ui.ctx());
             app.grid.filter_buttons.clear();
-            let ascending = crate::widgets::menu_icon_button(ui, crate::icons::Icon::SortAsc, "Sort Ascending", size.x);
-            if ascending.clicked() {
-                let _ = app.run("data.sortAscending", json!({"column": col_to_letters(col)}));
-                close = true;
-            }
-            let descending = crate::widgets::menu_icon_button(ui, crate::icons::Icon::SortDesc, "Sort Descending", size.x);
-            if descending.clicked() {
-                let _ = app.run("data.sortDescending", json!({"column": col_to_letters(col)}));
-                close = true;
-            }
+            if let Some((_, _, f)) = report {
+                ui.label(egui::RichText::new(&f.source_col).strong());
+            } else {
+                let ascending = crate::widgets::menu_icon_button(ui, crate::icons::Icon::SortAsc, "Sort Ascending", size.x);
+                if ascending.clicked() {
+                    let _ = app.run("data.sortAscending", json!({"column": col_to_letters(col)}));
+                    close = true;
+                }
+                let descending = crate::widgets::menu_icon_button(ui, crate::icons::Icon::SortDesc, "Sort Descending", size.x);
+                if descending.clicked() {
+                    let _ = app.run("data.sortDescending", json!({"column": col_to_letters(col)}));
+                    close = true;
+                }
 
-            app.grid.filter_buttons.extend([ascending.id, descending.id]);
+                app.grid.filter_buttons.extend([ascending.id, descending.id]);
+            }
             ui.separator();
             let fresh = app.grid.filter_checks.is_none();
             if fresh {
                 let list = &mut app.grid.filter_list;
-                let af = wb.sheet(si).and_then(|s| s.autofilter.as_ref());
-                app.grid.filter_narrow_search =
-                    !af.is_some_and(|af| af.criteria.iter().any(|(o, _)| Some(*o) == col.checked_sub(af.range.start.col)));
-                let Some(result) = list.load(ui, &wb, si, col) else { return };
-                list.colors = result.1;
-                app.grid.filter_checks = Some(result.0);
+                let checks = if let Some((_, pt, f)) = report {
+                    app.grid.filter_narrow_search = f.selected.is_none();
+                    match pivot_choices(&wb, si, pt, f) {
+                        Ok(checks) => checks,
+                        Err(e) => {
+                            ui.label(tr.tr(&e));
+                            return;
+                        }
+                    }
+                } else {
+                    let af = wb.sheet(si).and_then(|s| s.autofilter.as_ref());
+                    app.grid.filter_narrow_search =
+                        !af.is_some_and(|af| af.criteria.iter().any(|(o, _)| Some(*o) == col.checked_sub(af.range.start.col)));
+                    let Some(result) = list.load(ui, &wb, si, col) else { return };
+                    list.colors = result.1;
+                    result.0
+                };
+                app.grid.filter_checks = Some(checks);
             }
             let active = active_color(&wb, si, col);
-            if let Some((key, color)) = color_menu(ui, &app.grid.filter_list.colors, active, size.y, &mut app.grid.filter_buttons) {
-                let code = color.map_or_else(|| "auto".to_owned(), |[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"));
-                app.run_or_alert("data.filterBy", json!({"column": col_to_letters(col), (key): code}));
-                close = true;
-                return;
+            if report.is_none() {
+                if let Some((key, color)) = color_menu(ui, &app.grid.filter_list.colors, active, size.y, &mut app.grid.filter_buttons) {
+                    let code = color.map_or_else(|| "auto".to_owned(), |[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"));
+                    app.run_or_alert("data.filterBy", json!({"column": col_to_letters(col), (key): code}));
+                    close = true;
+                    return;
+                }
+            } else {
+                ui.label(egui::RichText::new(tr.tr("Filter")).strong());
             }
             let Some(mut checks) = app.grid.filter_checks.take() else { return };
             // A search narrows the visible list; on an unfiltered column without cross-search edits,
@@ -294,14 +340,22 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                 .horizontal(|ui| {
                     let clear = ui.button(crate::i18n::current(ui.ctx()).tr("Clear Filter"));
                     if clear.clicked() {
-                        app.run_or_alert("data.filterBy", json!({"column": col_to_letters(col), "clear": true}));
+                        if let Some((_, pt, f)) = report {
+                            app.run_or_alert("pivot.filter", json!({"pivot": pt.name, "field": f.source_col, "selected": null}));
+                        } else {
+                            app.run_or_alert("data.filterBy", json!({"column": col_to_letters(col), "clear": true}));
+                        }
                         close = true;
                     }
                     // Nothing checked would hide every row, so Enter (unlike a click on Apply) does nothing then.
-                    let apply = ui.button(tr.tr("Apply"));
+                    let apply = ui.add_enabled(report.is_none() || any, egui::Button::new(tr.tr("Apply")));
                     app.grid.filter_buttons.extend([clear.id, apply.id]);
                     if apply.clicked() || (enter && any) {
-                        if !keep_color {
+                        if let Some((_, pt, f)) = report {
+                            let labels: Vec<_> = checks.iter().filter(|c| c.checked && (!narrow || matches(&c.label))).map(|c| &c.label).collect();
+                            let selected = (labels.len() != checks.len()).then_some(labels);
+                            app.run_or_alert("pivot.filter", json!({"pivot": pt.name, "field": f.source_col, "selected": selected}));
+                        } else if !keep_color {
                             let other_filters = wb
                                 .sheet(si)
                                 .and_then(|s| s.autofilter.as_ref())

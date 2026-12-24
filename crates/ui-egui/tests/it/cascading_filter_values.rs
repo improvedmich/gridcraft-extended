@@ -395,6 +395,28 @@ fn clear_filter_button_uses_the_interface_language_and_works_from_the_keyboard()
 }
 
 #[test]
+fn pivot_report_filter_applies_and_clears_from_the_grid() {
+    let mut session = Session::new();
+    session.new_workbook();
+    session.execute("range.setValues", json!({"range":"A1","values":[["Region","Product","Sales"],["East","Tea",10],["West","Tea",20]]})).unwrap();
+    session.execute("selection.set", json!({"range":"A1"})).unwrap();
+    session.execute("insert.pivotTable", json!({"rows":["Region","Product"],"values":["Sales"]})).unwrap();
+    session.execute("pivot.moveField", json!({"field":"Region","from":"rows","to":"filters"})).unwrap();
+    let mut h = common::os_harness(session, egui::os::OperatingSystem::Windows);
+    click_filter(&mut h, "B1");
+    h.get_by_label("West").click();
+    h.run_steps(3);
+    h.get_by_label("Apply").click();
+    h.run_steps(3);
+    let caption = |h: &common::Harness| h.state().session.active().unwrap().wb.active().unwrap().value(CellRef::new(0, 1)).display();
+    assert_eq!(caption(&h), "East");
+    click_filter(&mut h, "B1");
+    h.get_by_label("Clear Filter").click();
+    h.run_steps(3);
+    assert_eq!(caption(&h), "(All)");
+}
+
+#[test]
 fn filter_by_fill_color_from_the_grid() {
     let mut session = Session::new();
     session.new_workbook();
