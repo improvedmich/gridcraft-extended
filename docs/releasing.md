@@ -65,7 +65,7 @@ version in `Cargo.toml`. Only a push to `release` creates a draft. The workflow 
 
 | Platform | Artifacts | Built on |
 |---|---|---|
-| macOS 11+ (Apple silicon and Intel) | universal `gridcraft-<v>-macos-universal.dmg`, `gridcraft-cli-<v>-macos-universal.zip` | `macos-15` |
+| macOS 11+ (Apple silicon and Intel) | universal `gridcraft-<v>-macos-universal.dmg`, `gridcraft-cli-<v>-macos-universal.zip` | `macos-15-intel` |
 | Windows 10+ x64 | `gridcraft-<v>-windows-x64.msi`, `gridcraft-<v>-windows-x64-portable.zip` | `windows-latest` |
 | Windows 10+ x86 (32-bit) | `gridcraft-<v>-windows-x86.msi`, `gridcraft-<v>-windows-x86-portable.zip` | `windows-latest` |
 | Windows 11 ARM64 | `gridcraft-<v>-windows-arm64.msi`, `…-portable.zip` (cross-compiled) | `windows-2022` |
