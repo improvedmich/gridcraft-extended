@@ -3,7 +3,8 @@
 Every push to the `release` branch runs `.github/workflows/release.yml`. It builds unsigned
 packages on standard GitHub-hosted runners and creates a **draft** GitHub Release after all
 builds succeed. The macOS packages are ad-hoc signed and are not notarized. The draft remains
-unpublished until a maintainer publishes it.
+unpublished until a maintainer publishes it. The draft job uses its GitHub job token and does not
+use the signing environment.
 
 This process was copied from DesignCraft and renamed. User-facing names say
 **GridCraft**. Files, binaries and ids stay lowercase
@@ -189,7 +190,7 @@ comes back from the VM. No signing (checksums are in `SHA256SUMS.txt`).
 ([`packaging/web/README.md`](../packaging/web/README.md)). Relative URLs only, so it works under
 any path and in an iframe; the script fails on root-absolute URLs.
 
-## Secrets and GitHub setup (org admin, once)
+## Upstream signed release setup (org admin, once)
 
 All signing secrets live in the repository's **`release` environment**, deployable only from the
 `release` branch; a ruleset restricts who can push that branch. Every job in `release.yml`

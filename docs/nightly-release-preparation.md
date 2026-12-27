@@ -27,13 +27,11 @@ existing `release` environment must admit `nightly-signer` alongside `release` b
 dispatch (a repository settings change, not a workflow one). Its trust closure is all of `.github/`
 and `packaging/`, including `packaging/env.sh`, which `import-cert.sh` sources with the Apple keys.
 On that branch only the pinned `nightly-sign.yml` caller may reach an environment: no app workflow
-binds one, nothing else calls `nightly-release.yml`, and the only caller of the shared stable
-`release.yml` is `release.yml`, whose callee must carry the stable-only environment guard. The
-contract tests check the in-repo part on every main PR; the settings scan also resolves the callee.
+binds one, and nothing else calls `nightly-release.yml`. The unsigned `release.yml` creates its
+draft directly on a push to `release`. The contract tests reject calls to the shared stable
+`release.yml` in this fork.
 Stable releases still come only from `refs/heads/release`. History does not carry over a switch
 between `release` and `nightly-signer`, so the switch happens before the first publication.
-
-Existing stable workflows are unchanged.
 
 **First runs.** The first runs are manual dispatches in this order: `nightly.yml` on main (only a
 listed manual actor passes the producer's plan step), then `nightly-sign.yml` on `nightly-signer` with that
@@ -95,9 +93,8 @@ any Sonar debt snapshot) before `nightly-signer` is advanced to it.
 - Manual actors are exactly the reviewed release managers in both `nightly.yml` and `.github/nightly-signing-policy.json`, with `automatic_signer_actors` empty.
 - Root serialization in `nightly-sign.yml` remains literal (`group: gridcraft-nightly-release`, `cancel-in-progress: false`); it carries no `queue:` key while actionlint 1.7.12 rejects that key, and the value is re-added when the hosted queue is qualified.
 - Installed policy v3 fields, bounds, platforms, candidate workflows, and Sonar identity match `sonar-project.properties` and the callers.
-- The `nightly-signer` trust-closure scan: no app workflow binds `environment:`, only
-  `nightly-sign.yml` calls `nightly-release.yml` at a 40-hex SHA, and the only caller of the
-  shared stable `release.yml` is `release.yml`.
+- The `nightly-signer` trust-closure scan rejects workflows that bind `environment:` or call
+  the shared stable `release.yml`. Only `nightly-sign.yml` can call `nightly-release.yml`.
 
 ## GridCraft's nightly-v1 flavor (the same branch)
 

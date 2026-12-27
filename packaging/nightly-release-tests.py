@@ -565,10 +565,6 @@ class NightlyInstalledPolicy(unittest.TestCase):
 
 
 SHARED = "storytold/craft-common-actions/.github/workflows/"
-# App workflows reviewed to call the shared stable release.yml. That callee must carry the
-# stable-only environment guard (dry runs and non-release refs bind no environment); the
-# nightly-signer settings scan checks the resolved callee before creating or advancing the branch.
-REVIEWED_STABLE_RELEASE_CALLERS = {"release.yml"}
 
 
 def app_workflows():
@@ -730,7 +726,7 @@ def trust_closure_problems(workflows):
 
     Every key it inspects comes from workflow_entries(), never a regex over the raw text.
     """
-    problems, stable_callers, signer_calls = [], set(), 0
+    problems, signer_calls = [], 0
     for name, source in workflows.items():
         entries, refused = workflow_entries(source)
         problems.extend(name + " uses YAML the scan cannot read (" + reason + ")" for reason in refused)
@@ -755,11 +751,7 @@ def trust_closure_problems(workflows):
                 if name != "nightly-sign.yml" or ref != "main":
                     problems.append(name + " calls nightly-release.yml@" + ref)
             if workflow.lower() in ("release.yml", "release.yaml"):
-                stable_callers.add(name)
-                if ref != "main" and not re.fullmatch(r"[0-9a-f]{40}", ref):
-                    problems.append(name + " calls release.yml@" + ref + "; use @main or a reviewed full SHA")
-    if stable_callers != REVIEWED_STABLE_RELEASE_CALLERS:
-        problems.append("shared release.yml callers are " + ", ".join(sorted(stable_callers)))
+                problems.append(f"{name} calls the shared {workflow}@{ref} (line {number})")
     if signer_calls != 1:
         problems.append("nightly-sign.yml must call nightly-release.yml exactly once")
     return problems
@@ -804,11 +796,18 @@ class NightlySignerBranchTrustClosure(unittest.TestCase):
             "another caller of the signer": {**tree, "extra.yml": "jobs:\n  x:\n    uses: " + SHARED + "nightly-release.yml@" + "a" * 40 + "\n"},
             "a signer caller on a non-main branch or tag ref": {**tree, "nightly-sign.yml": tree["nightly-sign.yml"].replace("nightly-release.yml@main", "nightly-release.yml@v1")},
             "a new stable release caller": {**tree, "extra.yml": "jobs:\n  x:\n    uses: " + SHARED + "release.yml@main\n"},
-            "a stable caller on a branch or tag ref": {**tree, "release.yml": tree["release.yml"].replace(SHARED + "release.yml@main", SHARED + "release.yml@v1")},
+            "the unsigned workflow calls the shared release": {**tree, "release.yml": "jobs:\n  x:\n    uses: " + SHARED + "release.yml@main\n"},
         }
         for label, workflows in bad.items():
             with self.subTest(case=label):
                 self.assertTrue(trust_closure_problems(workflows))
+
+    def test_unsigned_draft_requires_a_release_branch_push(self):
+        source = app_workflows()["release.yml"]
+        draft, = re.findall(r"(?ms)^  draft:\n(.*?)(?=^  \S|\Z)", source)
+        self.assertEqual(job_conditions(draft), [
+            (None, "github.event_name == 'push' && github.ref == 'refs/heads/release'"),
+        ])
 
     def test_quoted_keys_in_a_flow_mapping_are_read_not_masked(self):
         entries, refused = workflow_entries('jobs:\n  x: {runs-on: ubuntu-latest, "name": build}\n')
