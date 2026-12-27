@@ -946,7 +946,7 @@ pub(crate) fn rows_hidden_by_filters(wb: &Workbook, sheet: usize) -> std::collec
     let mut hidden = std::collections::HashSet::new();
     let Some(sh) = wb.sheet(sheet) else { return hidden };
     for (range, criteria) in collect_sheet_filters(sh) {
-        let prepared = PreparedFilter::new(wb, sh, range, &criteria);
+        let prepared = PreparedFilter::new(wb, sheet, sh, range, &criteria);
         hidden.extend((prepared.range.start.row.saturating_add(1)..=prepared.range.end.row).filter(|row| !prepared.row_passes(wb, sh, *row, false)));
     }
     hidden
@@ -971,7 +971,7 @@ pub(crate) fn reapply_after_sort(wb: &mut Workbook, sheet: usize, body: RangeRef
         return;
     }
     let active = collect_sheet_filters(sh);
-    let prepared: Vec<PreparedFilter<'_>> = active.iter().map(|(range, criteria)| PreparedFilter::new(wb, sh, *range, criteria)).collect();
+    let prepared: Vec<PreparedFilter<'_>> = active.iter().map(|(range, criteria)| PreparedFilter::new(wb, sheet, sh, *range, criteria)).collect();
     let mut hide: Vec<(u32, bool)> = Vec::new();
     for range in &affected {
         for row in range.start.row.saturating_add(1)..=range.end.row {
